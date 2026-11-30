@@ -1,0 +1,157 @@
+#!/bin/sh
+set -eu
+
+export DEBIAN_FRONTEND=noninteractive
+
+# Remove only packages whose payloads are clearly unrelated to the Intel N4000
+# target: AMD/NVIDIA graphics or CPU microcode, server/enterprise networking,
+# TV tuners, and DAHDI telephony. Do not invoke autoremove; mixed firmware and
+# shared desktop dependencies must remain installed.
+set --
+for package in \
+    amd64-microcode \
+    dahdi-firmware-nonfree \
+    firmware-amd-graphics \
+    firmware-ast \
+    firmware-bnx2 \
+    firmware-bnx2x \
+    firmware-cavium \
+    firmware-ivtv \
+    firmware-linux \
+    firmware-linux-nonfree \
+    firmware-marvell-prestera \
+    firmware-myricom \
+    firmware-netronome \
+    firmware-netxen \
+    firmware-nvidia-graphics \
+    firmware-nvidia-tesla-535-gsp \
+    firmware-qlogic \
+    firmware-siano; do
+    status="$(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null || true)"
+    if [ "$status" = installed ]; then
+        set -- "$@" "$package"
+    fi
+done
+if [ "$#" -gt 0 ]; then
+    apt-get -y --no-install-recommends -o APT::Get::AutomaticRemove=false purge "$@"
+fi
+
+# firmware-misc-nonfree is mixed-use, so retain the package and all ambiguous
+# Wi-Fi/audio/SoC assets. Remove only unmistakable NVIDIA, wired/server-network,
+# tuner, and cellular-modem payloads from that shared package. av7110 is the
+# tuner payload shipped by firmware-linux-free.
+firmware_root=/usr/lib/firmware
+for relative_path in \
+    amd \
+    amd-ucode \
+    amdgpu \
+    amdnpu \
+    nvidia \
+    ast_dp501_fw.bin \
+    bnx2 \
+    bnx2x \
+    cavium \
+    liquidio \
+    mrvl/prestera \
+    myri10ge_eth_big_z8e.dat \
+    myri10ge_eth_z8e.dat \
+    myri10ge_ethp_big_z8e.dat \
+    myri10ge_ethp_z8e.dat \
+    myri10ge_rss_eth_big_z8e.dat \
+    myri10ge_rss_eth_z8e.dat \
+    myri10ge_rss_ethp_big_z8e.dat \
+    myri10ge_rss_ethp_z8e.dat \
+    netronome \
+    netxen \
+    phanfw.bin \
+    qed \
+    qlogic \
+    3com \
+    cxgb3 \
+    cxgb4 \
+    kaweth \
+    microchip \
+    tehuti \
+    tigon \
+    as102_data1_st.hex \
+    as102_data2_st.hex \
+    av7110 \
+    dabusb \
+    dvb-fe-xc4000-1.4.1.fw \
+    dvb-fe-xc5000-1.6.114.fw \
+    dvb-fe-xc5000c-4.1.30.7.fw \
+    dvb-usb-dib0700-1.20.fw \
+    dvb-usb-it9135-01.fw \
+    dvb-usb-it9135-02.fw \
+    dvb-usb-terratec-h5-drxk.fw \
+    go7007 \
+    mts_cdma.fw \
+    mts_edge.fw \
+    mts_gsm.fw \
+    s2250.fw \
+    s2250_loader.fw \
+    v4l-cx231xx-avcore-01.fw \
+    v4l-cx23418-apu.fw \
+    v4l-cx23418-cpu.fw \
+    v4l-cx23418-dig.fw \
+    v4l-cx2341x-dec.fw \
+    v4l-cx2341x-enc.fw \
+    v4l-cx2341x-init.mpg \
+    v4l-cx23885-avcore-01.fw \
+    v4l-cx25840.fw \
+    v4l-pvrusb2-24xxx-01.fw \
+    v4l-pvrusb2-29xxx-01.fw; do
+    target="$firmware_root/$relative_path"
+    if [ -d "$target" ] && [ ! -L "$target" ]; then
+        rm -rf -- "$target"
+    else
+        rm -f -- "$target"
+    fi
+done
+rm -rf -- /usr/share/dahdi /var/lib/dahdi
+
+# Keep the remaining Intel, Wi-Fi, and audio support explicit and auditable.
+for package in \
+    firmware-intel-graphics \
+    firmware-intel-misc \
+    firmware-intel-sound \
+    firmware-iwlwifi \
+    firmware-ath9k-htc \
+    firmware-atheros \
+    firmware-brcm80211 \
+    firmware-mediatek \
+    firmware-realtek \
+    firmware-sof-signed \
+    intel-microcode; do
+    status="$(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null || true)"
+    if [ "$status" != installed ]; then
+        echo "Expected retained Intel/Wi-Fi/audio package is missing: $package" >&2
+        exit 1
+    fi
+done
+
+# Ensure initramfs does not retain any firmware removed from the root filesystem.
+if command -v update-initramfs >/dev/null 2>&1; then
+    update-initramfs -u -k all
+fi
+
+install -d -m 0755 /usr/share/doc/stanbeyond-ai-appliance
+cat > /usr/share/doc/stanbeyond-ai-appliance/N4000-FIRMWARE-SCOPE.txt <<'EOF'
+N4000-focused live-image firmware scope
+
+This image is a separate derivative of the generic appliance image. It removes
+AMD CPU microcode and AMD/NVIDIA graphics firmware; clearly server/enterprise
+network firmware; selected wired-network assets from the mixed firmware bundle;
+TV-tuner firmware; DAHDI telephony firmware; and cellular-modem firmware.
+
+Intel CPU microcode and Intel graphics/miscellaneous/sound firmware remain.
+Wi-Fi support remains, including Intel, Atheros, Broadcom, MediaTek, Realtek,
+Bluetooth, and other ambiguous wireless assets. Audio support remains, including
+Intel SOF and other mixed/uncertain audio firmware. Ambiguous assets in shared
+firmware packages are kept. This selection is based on package descriptions and
+payload paths, not a hardware probe of the N4000 laptop.
+
+The package database retains mixed-use firmware packages where only specific
+unrelated files were excluded. This is a live-image profile, not a claim that
+all package-managed firmware files are present for every device class.
+EOF

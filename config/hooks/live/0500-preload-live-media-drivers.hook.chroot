@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+
+# Make the IDE/ATAPI live CD visible before live-boot scans for /live/filesystem.squashfs.
+modules_file=/etc/initramfs-tools/modules
+mkdir -p "$(dirname "$modules_file")"
+touch "$modules_file"
+for module in ata_piix sr_mod; do
+    if ! grep -Eq "^[[:space:]]*${module}([[:space:]]|$)" "$modules_file"; then
+        printf '%s\n' "$module" >>"$modules_file"
+    fi
+done
+
+update-initramfs -u -k all

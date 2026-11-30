@@ -1,0 +1,20 @@
+live-boot
+live-config
+live-config-systemd
+linux-image-amd64
+systemd-sysv
+# Single-app Wayland kiosk session; intentionally no Xorg/LightDM/Openbox desktop.
+cage
+greetd
+# Keep X11 client support available in the unchanged Rust GUI binary.
+libxkbcommon-x11-0
+libgl1
+libegl1
+libgl1-mesa-dri
+libvulkan1
+mesa-vulkan-drivers
+firmware-intel-graphics
+# Shared C++ standard-library and OpenMP runtime for the bundled llama.cpp CLI.
+libstdc++6
+libgomp1
+curl

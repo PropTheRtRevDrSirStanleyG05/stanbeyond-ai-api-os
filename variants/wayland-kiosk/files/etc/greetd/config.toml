@@ -1,0 +1,13 @@
+# greetd owns VT 1 and launches the kiosk as the existing unprivileged user.
+[terminal]
+vt = 1
+
+# Fall back to a text login prompt if the kiosk session exits.
+[default_session]
+command = "/usr/sbin/agreety --cmd /bin/sh"
+user = "greeter"
+
+# The normal boot path runs the unchanged AI Appliance GUI under Cage.
+[initial_session]
+command = "/usr/local/bin/stanbeyond-wayland-kiosk"
+user = "appliance"

@@ -1,0 +1,55 @@
+#!/bin/sh
+set -eu
+
+lb_help="$(lb config --usage 2>&1 || true)"
+if ! printf '%s\n' "$lb_help" | grep -q -- '--bootloaders'; then
+    echo "This live-build is too old for Debian Trixie's trixie-security archive layout. Install a current Debian live-build package before building." >&2
+    exit 2
+fi
+
+set -- noauto \
+    --mode debian \
+    --distribution trixie \
+    --parent-distribution trixie \
+    --parent-mirror-bootstrap https://deb.debian.org/debian/ \
+    --parent-mirror-chroot https://deb.debian.org/debian/ \
+    --parent-mirror-chroot-security https://security.debian.org/debian-security/ \
+    --parent-mirror-binary https://deb.debian.org/debian/ \
+    --parent-mirror-binary-security https://security.debian.org/debian-security/ \
+    --architectures amd64 \
+    --archive-areas "main non-free-firmware" \
+    --parent-archive-areas "main non-free-firmware" \
+    --linux-flavours amd64 \
+    --initsystem systemd \
+    --initramfs live-boot \
+    --bootappend-live "boot=live components live-config.username=appliance live-config.user-fullname=Appliance live-config.nocomponents=sudo union=overlay" \
+    --iso-application "StanBeyond AI Appliance" \
+    --iso-publisher "Stanley Garland" \
+    --iso-volume "STANBEYOND_AI" \
+    --memtest none \
+    --ignore-system-defaults
+
+if printf '%s\n' "$lb_help" | grep -q -- '--binary-images'; then
+    set -- "$@" --binary-images iso-hybrid
+else
+    set -- "$@" --binary-image iso-hybrid
+fi
+
+if printf '%s\n' "$lb_help" | grep -q -- '--bootloaders'; then
+    set -- "$@" --bootloaders "grub-pc grub-efi" --debian-installer none --image-name stanbeyond-appliance
+else
+    # Kept as an explicit guard even though the check above normally exits first.
+    echo "This live-build lacks the Trixie-compatible boot configuration options." >&2
+    exit 2
+fi
+
+lb config "$@"
+
+# Current live-build keeps this value in config/chroot rather than exposing a
+# command-line option. Replace a stale aufs default to match Debian Trixie's
+# live-boot package and the explicit overlay boot argument above.
+if grep -q '^LB_UNION_FILESYSTEM=' config/chroot; then
+    sed -i 's/^LB_UNION_FILESYSTEM=.*/LB_UNION_FILESYSTEM="overlay"/' config/chroot
+else
+    printf '\nLB_UNION_FILESYSTEM="overlay"\n' >> config/chroot
+fi

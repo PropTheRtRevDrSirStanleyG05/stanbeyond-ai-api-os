@@ -1,0 +1,22 @@
+live-boot
+live-config
+live-config-systemd
+linux-image-amd64
+systemd-sysv
+xserver-xorg
+lightdm
+lightdm-gtk-greeter
+openbox
+# eframe/winit X11 keymap loader and Openbox's XDG autostart helper.
+libxkbcommon-x11-0
+python3-xdg
+libgl1
+libegl1
+libgl1-mesa-dri
+libvulkan1
+mesa-vulkan-drivers
+firmware-intel-graphics
+# Shared C++ standard-library and OpenMP runtime for the bundled llama.cpp CLI.
+libstdc++6
+libgomp1
+curl

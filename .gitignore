@@ -1,0 +1,14 @@
+/target/
+/binary/
+/chroot/
+/cache/
+/build/
+/.build/
+/local/
+/binary.hybrid.iso
+/*.hybrid.iso
+/config/includes.chroot/usr/local/bin/stanbeyond-ai-appliance
+/config/includes.chroot/usr/local/bin/llama-cli
+/config/includes.chroot/usr/share/doc/stanbeyond-ai-appliance/llama.cpp/
+*.swp
+.DS_Store

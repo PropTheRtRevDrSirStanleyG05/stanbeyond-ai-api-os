@@ -1,0 +1,3 @@
+#!/bin/sh
+# This runs in the unprivileged live-session user after LightDM starts Openbox.
+/usr/local/bin/stanbeyond-ai-appliance &
