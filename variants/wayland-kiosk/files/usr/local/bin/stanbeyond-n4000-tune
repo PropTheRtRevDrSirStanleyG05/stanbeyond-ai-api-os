@@ -1,0 +1,66 @@
+#!/bin/sh
+# N4000 hardware tuning for the HP Stream (Celeron N4000, UHD 600, 4GB RAM).
+# Best-effort only: every write is guarded, failures are logged, and this
+# script always exits 0 so a missing sysfs path can never fail the boot.
+# Unmeasured on the N4000: no speed or token result is claimed for any of this.
+set -u
+
+log() {
+    echo "stanbeyond-n4000-tune: $*"
+}
+
+# CPU: performance governor on every core that exposes cpufreq.
+for gov in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_governor; do
+    [ -w "$gov" ] || continue
+    if echo performance > "$gov" 2>/dev/null; then
+        log "set $gov to performance"
+    else
+        log "could not set $gov to performance"
+    fi
+done
+
+# iGPU: lock the UHD 600 to 650MHz (Chat 1 plan). Both the floor and the
+# boost ceiling go to 650 so the GPU does not clock down or up.
+for card in /sys/class/drm/card*; do
+    for f in gt_min_freq_mhz gt_boost_freq_mhz; do
+        path="$card/$f"
+        [ -w "$path" ] || continue
+        if echo 650 > "$path" 2>/dev/null; then
+            log "set $path to 650"
+        else
+            log "could not set $path to 650"
+        fi
+    done
+done
+
+# RAPL power limits: NOT raised by default. The N4000 is a 6W fanless part
+# and the chats give no PL1/PL2 values, so guessing a raise risks thermal
+# throttling or shutdown. Current limits are logged for the on-laptop
+# checks. Opt-in only: set STANBEYOND_RAPL_PL1_UW / STANBEYOND_RAPL_PL2_UW
+# (microwatts) in /etc/default/stanbeyond-n4000-tune to raise them.
+if [ -r /etc/default/stanbeyond-n4000-tune ]; then
+    # shellcheck disable=SC1091
+    . /etc/default/stanbeyond-n4000-tune
+fi
+for rapl in /sys/class/powercap/intel-rapl/intel-rapl:0; do
+    [ -d "$rapl" ] || continue
+    for constraint in "$rapl"/constraint_0_power_limit_uw "$rapl"/constraint_1_power_limit_uw; do
+        [ -r "$constraint" ] && log "current $constraint = $(cat "$constraint" 2>/dev/null)"
+    done
+    if [ -n "${STANBEYOND_RAPL_PL1_UW:-}" ] && [ -w "$rapl/constraint_0_power_limit_uw" ]; then
+        if echo "$STANBEYOND_RAPL_PL1_UW" > "$rapl/constraint_0_power_limit_uw" 2>/dev/null; then
+            log "raised PL1 to $STANBEYOND_RAPL_PL1_UW uW (opt-in)"
+        else
+            log "could not raise PL1"
+        fi
+    fi
+    if [ -n "${STANBEYOND_RAPL_PL2_UW:-}" ] && [ -w "$rapl/constraint_1_power_limit_uw" ]; then
+        if echo "$STANBEYOND_RAPL_PL2_UW" > "$rapl/constraint_1_power_limit_uw" 2>/dev/null; then
+            log "raised PL2 to $STANBEYOND_RAPL_PL2_UW uW (opt-in)"
+        else
+            log "could not raise PL2"
+        fi
+    fi
+done
+
+exit 0

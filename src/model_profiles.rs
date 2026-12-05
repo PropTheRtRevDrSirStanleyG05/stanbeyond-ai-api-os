@@ -225,7 +225,7 @@ pub const QWEN3_06B_Q8_0_SMOKE_TEST: ModelProfile = ModelProfile {
     architecture: "qwen3",
     parameter_count: "0.6B",
     license: "Apache-2.0",
-    upstream_context_length: 32_768,
+    upstream_context_length: 40_960,
     default_context_length: 2_048,
     default_output_tokens: 128,
     default_cpu_threads: 2,
@@ -261,13 +261,18 @@ mod tests {
         GgufMetadata {
             name: Some("Qwen3-0.6B".to_string()),
             architecture: Some("qwen3".to_string()),
-            context_length: Some(32_768),
+            // Real file Qwen3-0.6B-Q8_0.gguf (SHA-256 9465e63a…,
+            // downloaded 2026-12-05 from Qwen/Qwen3-0.6B-GGUF) declares
+            // qwen3.context_length = 40960, not the 32768 the model card
+            // lists. The profile must match the file, not the card.
+            context_length: Some(40_960),
             embedding_length: None,
             block_count: Some(28),
             attention_head_count: Some(16),
             attention_head_count_kv: Some(8),
             declared_file_type: None,
             quantization_version: None,
+            alignment: None,
         }
     }
 

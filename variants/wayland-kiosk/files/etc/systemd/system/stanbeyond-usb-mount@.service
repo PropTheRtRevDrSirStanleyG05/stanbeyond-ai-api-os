@@ -1,0 +1,9 @@
+[Unit]
+Description=Mount USB model drive %I read-only for mmap GGUF use
+After=local-fs.target
+
+[Service]
+Type=oneshot
+# No RemainAfterExit: each USB insert event must run the helper again.
+# The helper is idempotent, mounts read-only, and always exits 0.
+ExecStart=/usr/local/bin/stanbeyond-usb-mount %I

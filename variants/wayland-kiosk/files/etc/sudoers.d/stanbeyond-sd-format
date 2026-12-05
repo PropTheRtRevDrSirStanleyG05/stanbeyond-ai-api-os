@@ -1,0 +1,10 @@
+# Allow the unprivileged kiosk user to format a removable microSD card
+# for swap, and nothing else. The helper re-validates the device itself
+# (whole-disk /dev/mmcblkN with N >= 1, removable, unmounted,
+# unpartitioned, sane size) before running wipefs/mkswap, so the helper
+# — not this sudoers rule — is the security boundary: even a wildcard
+# argument here cannot make the helper touch the eMMC, a partition, or
+# a USB/NVMe disk. No other command is permitted, and no password is
+# required, so the GUI can run it after the user's two-step confirmation
+# without an interactive prompt.
+appliance ALL=(root) NOPASSWD: /usr/local/bin/stanbeyond-sd-format /dev/mmcblk*

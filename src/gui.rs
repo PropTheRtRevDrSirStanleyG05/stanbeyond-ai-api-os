@@ -1,4 +1,6 @@
 use crate::chat::{self, ChatTurn};
+use crate::cluster::{self, ClusterSnapshot};
+use crate::context;
 use crate::gguf::{self, GgufHeader, GgufMetadata};
 use crate::hardware::{self, HardwareSnapshot, ProbeStatus};
 use crate::huggingface::{self, HubFileRole, HubModel, HubModelDetails, QuantPreference};
@@ -6,10 +8,13 @@ use crate::inference::{self, GenerationEvent, GenerationResult};
 use crate::memory_estimate;
 use crate::model_library::{self, DriveEntry, ModelEntry, MountedVolume};
 use crate::model_profiles::{self, ModelProfile, RuntimeGate, TARGET_MODEL_PROFILES};
+use crate::sd_format;
 use eframe::egui;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -43,6 +48,44 @@ pub struct ApplianceApp {
     token_limit: u32,
     context_size: u32,
     threads: u32,
+    /// GPU layers requested from llama.cpp (0 = CPU only). A request, not
+    /// a guarantee; the pinned CPU build may ignore it.
+    gpu_layers: u32,
+    /// Physical micro-batch requested (`--ub`), 64 or 128.
+    micro_batch: u32,
+    /// Flash attention requested (`-fa on` / `-fa off`).
+    flash_attention: bool,
+    cache_type_k: String,
+    cache_type_v: String,
+    /// When true, use the safe q4_0 / q4_0 KV pair instead of the
+    /// requested asymmetric pair.
+    safe_cache_types: bool,
+    /// Prompt-cache reuse chunk size. llama-server-only; held for a future
+    /// server mode and for context-backend plumbing, never passed to
+    /// llama-cli.
+    cache_reuse: u32,
+    /// Context-state directory (KV slot files / `.clm` state). Empty means
+    /// the default under the app data directory.
+    slot_save_path: String,
+    /// Experimental pillars (all opt-in, off by default). Paths are
+    /// empty when unset; numeric MoE values of 0 mean unset (the
+    /// upstream default is 0 for each of them).
+    speculative: inference::SpeculativeMode,
+    draft_model: String,
+    draft_n_max: u32,
+    grammar_file: String,
+    direct_io: bool,
+    control_vector: String,
+    control_vector_scale: String,
+    override_tensor: String,
+    cpu_moe: bool,
+    n_cpu_moe: u32,
+    moe_cache_mib: u32,
+    moe_cache_cpu_share: f32,
+    lora: String,
+    lora_scale: String,
+    rpc_servers: String,
+    generation_context_backend_label: String,
     generation_output: String,
     generation_output_bytes: Vec<u8>,
     generation_output_truncated: bool,
@@ -56,6 +99,31 @@ pub struct ApplianceApp {
     chat_model_path: Option<PathBuf>,
     pending_user_message: Option<String>,
     chat_note: String,
+    /// Latest USB-cluster snapshot from the background supervisor.
+    cluster_snapshot: ClusterSnapshot,
+    /// Whether the cluster supervisor thread has been started (once,
+    /// lazily, from `update` so unit tests that build the app do not
+    /// spawn it).
+    cluster_poll_started: bool,
+    /// Shared with the supervisor thread: true while a generation
+    /// runs, so a mode switch is deferred instead of applied.
+    cluster_generation_running: Arc<AtomicBool>,
+    /// Counter bumped by "Rescan now" (and when a generation ends);
+    /// the supervisor thread rescans immediately when it changes.
+    cluster_rescan_requested: Arc<AtomicU64>,
+    /// Whole-disk block devices enumerated for the SD-format panel.
+    sd_devices: Vec<sd_format::SdDeviceInfo>,
+    /// Status line for the SD-format panel.
+    sd_status: String,
+    /// Exact device path selected in the SD-format panel, if any.
+    sd_selected: Option<String>,
+    /// Device path armed by the first confirm click; the second click
+    /// (the FORMAT button) is the only path that starts a format.
+    sd_armed: Option<String>,
+    /// True while a format worker thread is running.
+    sd_running: bool,
+    /// Step log of the most recent format run.
+    sd_log: Vec<String>,
 }
 
 struct ModelInspection {
@@ -67,12 +135,17 @@ struct ModelInspection {
     tensor_type_scan_error: Option<String>,
     profile: Option<&'static ModelProfile>,
     direct_io: ProbeStatus,
+    /// Import-time topology report (P07); `None` when the descriptor
+    /// scan failed, in which case the header/metadata above still show.
+    topology: Option<gguf::ModelTopology>,
 }
 
 enum AppEvent {
     HubSearch(Result<Vec<HubModel>, String>),
     HubDetails(Result<HubModelDetails, String>),
     PublicDownload(Result<ModelEntry, String>),
+    Cluster(ClusterSnapshot),
+    SdFormat(Result<sd_format::FormatReport, String>),
     DriveListing {
         root: PathBuf,
         directory: PathBuf,
@@ -128,6 +201,30 @@ impl Default for ApplianceApp {
             threads: std::thread::available_parallelism()
                 .map(|count| count.get().min(inference::MAX_THREADS as usize) as u32)
                 .unwrap_or(1),
+            gpu_layers: inference::DEFAULT_GPU_LAYERS,
+            micro_batch: inference::DEFAULT_MICRO_BATCH,
+            flash_attention: inference::DEFAULT_FLASH_ATTENTION,
+            cache_type_k: inference::DEFAULT_CACHE_TYPE_K.to_string(),
+            cache_type_v: inference::DEFAULT_CACHE_TYPE_V.to_string(),
+            safe_cache_types: false,
+            cache_reuse: inference::DEFAULT_CACHE_REUSE,
+            slot_save_path: String::new(),
+            speculative: inference::SpeculativeMode::None,
+            draft_model: String::new(),
+            draft_n_max: inference::DEFAULT_DRAFT_N_MAX,
+            grammar_file: String::new(),
+            direct_io: false,
+            control_vector: String::new(),
+            control_vector_scale: String::new(),
+            override_tensor: String::new(),
+            cpu_moe: false,
+            n_cpu_moe: 0,
+            moe_cache_mib: 0,
+            moe_cache_cpu_share: 0.0,
+            lora: String::new(),
+            lora_scale: String::new(),
+            rpc_servers: String::new(),
+            generation_context_backend_label: "Not selected yet".to_string(),
             generation_output: String::new(),
             generation_output_bytes: Vec::new(),
             generation_output_truncated: false,
@@ -145,8 +242,42 @@ impl Default for ApplianceApp {
             chat_model_path: None,
             pending_user_message: None,
             chat_note: "Chat history is kept in memory only and cleared when the app closes.".to_string(),
+            cluster_snapshot: ClusterSnapshot::default(),
+            cluster_poll_started: false,
+            cluster_generation_running: Arc::new(AtomicBool::new(false)),
+            cluster_rescan_requested: Arc::new(AtomicU64::new(0)),
+            sd_devices: sd_format::enumerate_sd_candidates(),
+            sd_status: "Enumerated whole-disk block devices; only a removable MMC whole disk can be selected for formatting.".to_string(),
+            sd_selected: None,
+            sd_armed: None,
+            sd_running: false,
+            sd_log: Vec::new(),
         }
     }
+}
+
+/// Parse an optional scale text field (control-vector / LoRA scale).
+/// Blank means "no scale"; a present value must parse as a finite
+/// number, and the range check happens in request validation.
+fn parse_optional_scale(text: &str) -> Result<Option<f32>, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    trimmed
+        .parse::<f32>()
+        .map_err(|_| {
+            format!(
+                "Scale {trimmed:?} is not a number; leave it blank or enter a number such as 1.0."
+            )
+        })
+        .and_then(|scale| {
+            if scale.is_finite() {
+                Ok(Some(scale))
+            } else {
+                Err(format!("Scale {trimmed:?} must be a finite number."))
+            }
+        })
 }
 
 impl ApplianceApp {
@@ -401,9 +532,64 @@ impl ApplianceApp {
         }
     }
 
+    /// Start the USB-cluster supervisor thread once. It polls
+    /// discovery every few seconds (and immediately when the udev
+    /// rescan flag or the "Rescan now" button asks), pushes the
+    /// worker to new eligible ADB devices, and reports snapshots
+    /// through the app-event channel. It never touches the UI
+    /// thread and never fails the app: with no adb, no worker
+    /// binary, or no device it just keeps reporting Standalone.
+    fn start_cluster_supervisor(&mut self) {
+        if self.cluster_poll_started {
+            return;
+        }
+        self.cluster_poll_started = true;
+        let sender = self.app_events_sender.clone();
+        let generation_running = Arc::clone(&self.cluster_generation_running);
+        let rescan_requested = Arc::clone(&self.cluster_rescan_requested);
+        thread::Builder::new()
+            .name("stanbeyond-cluster-supervisor".to_string())
+            .spawn(move || {
+                let mut supervisor = cluster::ClusterSupervisor::default();
+                let mut last_snapshot = cluster::ClusterSnapshot::default();
+                let mut last_rescan = rescan_requested.load(Ordering::Acquire);
+                loop {
+                    let mut scan_now = supervisor.rescan_requested();
+                    let requested = rescan_requested.load(Ordering::Acquire);
+                    if requested != last_rescan {
+                        last_rescan = requested;
+                        scan_now = true;
+                    }
+                    let _ = scan_now;
+                    let snapshot = supervisor.poll(generation_running.load(Ordering::Acquire));
+                    if snapshot.mode != last_snapshot.mode
+                        || snapshot.pending_mode != last_snapshot.pending_mode
+                        || snapshot.nodes.len() != last_snapshot.nodes.len()
+                        || snapshot
+                            .nodes
+                            .iter()
+                            .zip(last_snapshot.nodes.iter())
+                            .any(|(a, b)| a.state != b.state || a.id != b.id)
+                        || snapshot.note != last_snapshot.note
+                    {
+                        last_snapshot = snapshot.clone();
+                        if sender.send(AppEvent::Cluster(snapshot)).is_err() {
+                            break;
+                        }
+                    }
+                    thread::sleep(cluster::DISCOVERY_INTERVAL);
+                }
+            })
+            .ok();
+    }
+
     fn poll_app_events(&mut self, context: &egui::Context) {
         loop {
             match self.app_events.try_recv() {
+                Ok(AppEvent::Cluster(snapshot)) => {
+                    self.cluster_snapshot = snapshot;
+                    context.request_repaint();
+                }
                 Ok(AppEvent::HubSearch(result)) => {
                     self.hf_running = false;
                     match result {
@@ -445,6 +631,24 @@ impl ApplianceApp {
                         Err(error) => self.hf_status = format!("Model download failed: {error}"),
                     }
                 }
+                Ok(AppEvent::SdFormat(result)) => {
+                    self.sd_running = false;
+                    self.sd_armed = None;
+                    match result {
+                        Ok(report) => {
+                            self.sd_log = report.steps.clone();
+                            self.sd_status = if report.swap_active_after {
+                                format!("Formatted {} as raw-block swap and verified (blkid TYPE=swap); active as swap at tiered-swap priority 10.", report.device)
+                            } else {
+                                format!("Formatted {} as raw-block swap and verified (blkid TYPE=swap), but it is not active swap yet — the tiered-swap service may need a restart, or the card may need to be reinserted.", report.device)
+                            };
+                        }
+                        Err(error) => {
+                            self.sd_status = format!("Format failed: {error}");
+                        }
+                    }
+                    self.refresh_sd_devices();
+                }
                 Ok(AppEvent::DriveListing {
                     root,
                     directory,
@@ -468,14 +672,216 @@ impl ApplianceApp {
                 Err(TryRecvError::Disconnected) => {
                     self.hf_running = false;
                     self.drive_loading = false;
+                    self.sd_running = false;
                     self.hf_status =
                         "A background metadata task disconnected unexpectedly.".to_string();
                     break;
                 }
             }
         }
-        if self.hf_running || self.drive_loading {
+        if self.hf_running || self.drive_loading || self.sd_running {
             context.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
+    /// Re-enumerate block devices for the SD-format panel. A selection
+    /// that is no longer present (or no longer eligible) is dropped, and
+    /// a pending arm is cleared, so a stale selection can never be
+    /// formatted.
+    fn refresh_sd_devices(&mut self) {
+        self.sd_devices = sd_format::enumerate_sd_candidates();
+        let selected_still_eligible = self.sd_selected.as_ref().is_some_and(|selected| {
+            self.sd_devices
+                .iter()
+                .any(|device| &device.device_path == selected && sd_format::is_eligible(device))
+        });
+        if !selected_still_eligible {
+            self.sd_selected = None;
+            self.sd_armed = None;
+        }
+    }
+
+    /// Start the format worker for one already-armed device. The worker
+    /// re-runs the eligibility gate and requires the exact confirm token;
+    /// this method only launches it after the GUI's second confirm click.
+    fn start_sd_format(&mut self, device_path: String) {
+        if self.sd_running {
+            return;
+        }
+        self.sd_running = true;
+        self.sd_log.clear();
+        self.sd_status =
+            format!("Formatting {device_path} as raw-block swap… do not remove the card.");
+        let sender = self.app_events_sender.clone();
+        if let Err(error) = thread::Builder::new()
+            .name("sd-format".to_string())
+            .spawn(move || {
+                let result =
+                    sd_format::format_sd_card(&device_path, sd_format::FORMAT_CONFIRM_TOKEN);
+                let _ = sender.send(AppEvent::SdFormat(result));
+            })
+        {
+            self.sd_running = false;
+            self.sd_status = format!("Could not start the SD-format task: {error}");
+        }
+    }
+
+    /// One-click "Format SD card for swap" panel. Lists eligible devices
+    /// only as selectable; ineligible devices are shown with their
+    /// rejection reasons. Formatting needs two explicit clicks (prepare,
+    /// then FORMAT) and never runs on insert, on boot, or on selection.
+    fn sd_format_panel(&mut self, ui: &mut egui::Ui) {
+        ui.small("Formats ONE removable microSD card as raw-block swap for the tiered-swap service (priority 10). The internal eMMC (/dev/mmcblk0), USB disks, NVMe drives, partitions, mounted devices, and partitioned cards can never be selected. ALL data on the formatted card is destroyed.");
+        if ui
+            .add_enabled(!self.sd_running, egui::Button::new("Refresh SD devices"))
+            .clicked()
+        {
+            self.refresh_sd_devices();
+            self.sd_status = "Refreshed the block-device list.".to_string();
+        }
+        ui.label(&self.sd_status);
+
+        let devices = self.sd_devices.clone();
+        let eligible: Vec<&sd_format::SdDeviceInfo> = devices
+            .iter()
+            .filter(|device| sd_format::is_eligible(device))
+            .collect();
+        if eligible.is_empty() {
+            ui.label(
+                egui::RichText::new(
+                    "No eligible SD card found — the format button is disabled. \
+                     Insert a removable microSD card and press Refresh SD devices.",
+                )
+                .strong(),
+            );
+        } else {
+            ui.label("Eligible SD card(s) — select one:");
+            let mut newly_selected = None;
+            for device in &eligible {
+                let selected = self.sd_selected.as_deref() == Some(device.device_path.as_str());
+                let label = format!(
+                    "{} · {} · {}",
+                    device.device_path,
+                    device
+                        .model
+                        .as_deref()
+                        .or(device.vendor.as_deref())
+                        .unwrap_or("Unknown model"),
+                    hardware::format_bytes(device.size_bytes)
+                );
+                if ui.selectable_label(selected, label).clicked() {
+                    newly_selected = Some(device.device_path.clone());
+                }
+            }
+            if let Some(selected) = newly_selected {
+                // A new selection disarms any earlier prepare step.
+                if self.sd_selected.as_deref() != Some(selected.as_str()) {
+                    self.sd_armed = None;
+                }
+                self.sd_selected = Some(selected);
+            }
+        }
+
+        // Ineligible devices are shown, with reasons, so an absent card
+        // is distinguishable from a rejected eMMC/USB/NVMe disk.
+        let ineligible: Vec<&sd_format::SdDeviceInfo> = devices
+            .iter()
+            .filter(|device| !sd_format::is_eligible(device))
+            .collect();
+        if !ineligible.is_empty() {
+            ui.add_space(6.0);
+            ui.small(
+                "Not eligible (shown so a rejected disk is never mistaken for an absent card):",
+            );
+            for device in ineligible {
+                ui.small(format!(
+                    "{} — {}",
+                    device.device_path,
+                    sd_format::eligibility_summary(device)
+                ));
+            }
+        }
+
+        if let Some(selected_path) = self.sd_selected.clone() {
+            let Some(device) = devices
+                .iter()
+                .find(|device| device.device_path == selected_path)
+            else {
+                return;
+            };
+            ui.add_space(6.0);
+            ui.separator();
+            kv(ui, "Selected device", &device.device_path);
+            kv(
+                ui,
+                "Vendor / model",
+                &match (&device.vendor, &device.model) {
+                    (Some(vendor), Some(model)) => format!("{vendor} {model}"),
+                    (Some(vendor), None) => vendor.clone(),
+                    (None, Some(model)) => model.clone(),
+                    (None, None) => "Unknown".to_string(),
+                },
+            );
+            kv(ui, "Size", &hardware::format_bytes(device.size_bytes));
+            kv(
+                ui,
+                "Current filesystem",
+                device
+                    .filesystem_type
+                    .as_deref()
+                    .unwrap_or("None detected (whole device)"),
+            );
+            kv(
+                ui,
+                "Partitions",
+                if device.has_partitions {
+                    "Present — this card would have been rejected"
+                } else {
+                    "None"
+                },
+            );
+            ui.label(
+                egui::RichText::new(
+                    "WARNING: formatting destroys ALL data on this card. \
+                     The card becomes raw swap only — it will no longer hold files. \
+                     Check the device path above against the card you inserted before confirming.",
+                )
+                .color(egui::Color32::from_rgb(243, 185, 85))
+                .strong(),
+            );
+
+            let armed = self.sd_armed.as_deref() == Some(selected_path.as_str());
+            if self.sd_running {
+                ui.label("Formatting… do not remove the card.");
+            } else if armed {
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(format!("FORMAT {} — destroy all data", device.device_path))
+                        .clicked()
+                    {
+                        self.start_sd_format(device.device_path.clone());
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.sd_armed = None;
+                    }
+                });
+            } else if ui.button("Prepare format…").clicked() {
+                // First click only arms the confirm button; nothing is
+                // formatted until the FORMAT button is pressed.
+                self.sd_armed = Some(selected_path);
+            }
+        }
+
+        if !self.sd_log.is_empty() {
+            ui.add_space(6.0);
+            ui.small("Most recent format run:");
+            egui::ScrollArea::vertical()
+                .max_height(112.0)
+                .show(ui, |ui| {
+                    for line in &self.sd_log {
+                        ui.small(line);
+                    }
+                });
         }
     }
 
@@ -500,10 +906,11 @@ impl ApplianceApp {
             for volume in self.mounted_volumes.clone() {
                 let selected = self.selected_drive_root.as_ref() == Some(&volume.mount_point);
                 let label = format!(
-                    "{} · {} · {}",
+                    "{} · {} · {} · storage tier: {}",
                     volume.mount_point.display(),
                     volume.source,
-                    volume.file_system
+                    volume.file_system,
+                    volume.storage_tier.as_str()
                 );
                 if ui
                     .selectable_label(selected, label)
@@ -825,6 +1232,7 @@ impl ApplianceApp {
 
     fn inspect_model(&mut self, path: &Path) {
         self.model_path = path.display().to_string();
+        let topology = gguf::profile_topology(path).ok();
         let inspection = match gguf::inspect_file_with_tensor_type_counts(path) {
             Ok((size_bytes, header, metadata, tensor_type_counts)) => Ok(ModelInspection {
                 path: path.to_path_buf(),
@@ -835,6 +1243,7 @@ impl ApplianceApp {
                 tensor_type_counts,
                 tensor_type_scan_error: None,
                 direct_io: gguf::probe_direct_io(path),
+                topology,
             }),
             Err(tensor_error) => gguf::inspect_file(path)
                 .map(|(size_bytes, header, metadata)| ModelInspection {
@@ -846,6 +1255,7 @@ impl ApplianceApp {
                     tensor_type_counts: Vec::new(),
                     tensor_type_scan_error: Some(tensor_error.to_string()),
                     direct_io: gguf::probe_direct_io(path),
+                    topology,
                 })
                 .map_err(|header_error| {
                     format!("{header_error}; tensor descriptor scan also failed: {tensor_error}")
@@ -900,11 +1310,19 @@ impl ApplianceApp {
             }
         };
         let prompt_note = if formatted_prompt.omitted_turns > 0 {
+            let summary_note = match formatted_prompt.summary_turns {
+                0 => "No summary of the omitted turns fit.".to_string(),
+                count => format!(
+                    "A short extractive summary of {count} omitted turn(s) is pinned after the context header."
+                ),
+            };
             format!(
-                "Using {} recent completed turn(s); {} older turn(s) are omitted to fit the {}-byte prompt limit. Session history stays in memory only.",
+                "Using {} recent completed turn(s); {} older turn(s) are omitted to fit the {}-byte prompt limit ({} byte(s) trimmed from older turns by compression). {}. Session history stays in memory only.",
                 formatted_prompt.included_turns,
                 formatted_prompt.omitted_turns,
-                inference::MAX_PROMPT_BYTES
+                inference::MAX_PROMPT_BYTES,
+                formatted_prompt.compressed_bytes,
+                summary_note
             )
         } else {
             format!(
@@ -949,16 +1367,93 @@ impl ApplianceApp {
                 .map(|profile| profile.sampling.top_k)
                 .unwrap_or(inference::DEFAULT_TOP_K),
             profile,
+            gpu_layers: self.gpu_layers,
+            micro_batch: self.micro_batch,
+            flash_attention: self.flash_attention,
+            cache_type_k: self.cache_type_k.clone(),
+            cache_type_v: self.cache_type_v.clone(),
+            safe_cache_types: self.safe_cache_types,
+            cache_reuse: self.cache_reuse,
+            slot_save_path: if self.slot_save_path.trim().is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(self.slot_save_path.trim()))
+            },
+            speculative: self.speculative,
+            draft_model: if self.draft_model.trim().is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(self.draft_model.trim()))
+            },
+            draft_n_max: self.draft_n_max,
+            grammar_file: if self.grammar_file.trim().is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(self.grammar_file.trim()))
+            },
+            direct_io: self.direct_io,
+            control_vector: if self.control_vector.trim().is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(self.control_vector.trim()))
+            },
+            control_vector_scale: match parse_optional_scale(&self.control_vector_scale) {
+                Ok(scale) => scale,
+                Err(error) => {
+                    self.generation_status = error;
+                    return;
+                }
+            },
+            override_tensor: if self.override_tensor.trim().is_empty() {
+                None
+            } else {
+                Some(self.override_tensor.trim().to_string())
+            },
+            cpu_moe: self.cpu_moe,
+            n_cpu_moe: if self.n_cpu_moe == 0 {
+                None
+            } else {
+                Some(self.n_cpu_moe)
+            },
+            moe_cache_mib: if self.moe_cache_mib == 0 {
+                None
+            } else {
+                Some(self.moe_cache_mib)
+            },
+            moe_cache_cpu_share: if self.moe_cache_cpu_share == 0.0 {
+                None
+            } else {
+                Some(self.moe_cache_cpu_share)
+            },
+            lora: if self.lora.trim().is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(self.lora.trim()))
+            },
+            lora_scale: match parse_optional_scale(&self.lora_scale) {
+                Ok(scale) => scale,
+                Err(error) => {
+                    self.generation_status = error;
+                    return;
+                }
+            },
+            rpc_servers: if self.rpc_servers.trim().is_empty() {
+                None
+            } else {
+                Some(self.rpc_servers.trim().to_string())
+            },
         };
         let run_model_path = request.model_path.clone();
         self.generation_model_path = None;
         self.generation_backend_label = "No backend started for this selection".to_string();
+        self.generation_context_backend_label = "Not selected yet".to_string();
         match inference::start(request) {
             Ok(handle) => {
                 self.generation_output.clear();
                 self.generation_output_bytes.clear();
                 self.generation_output_truncated = false;
                 self.generation_backend_label = handle.backend_label;
+                self.generation_context_backend_label = handle.context_backend.description();
                 self.generation_model_path = Some(run_model_path);
                 self.generation_status =
                     "Loading the model; assistant text will stream here as it is generated..."
@@ -966,6 +1461,8 @@ impl ApplianceApp {
                 self.generation_events = Some(handle.events);
                 self.generation_stop = Some(handle.stop);
                 self.generation_running = true;
+                self.cluster_generation_running
+                    .store(true, Ordering::Release);
                 self.pending_user_message = Some(self.prompt.clone());
             }
             Err(error) => {
@@ -1092,10 +1589,80 @@ impl ApplianceApp {
             self.generation_running = false;
             self.generation_events = None;
             self.generation_stop = None;
+            // Let the cluster supervisor apply any switch that was
+            // deferred while this generation ran.
+            self.cluster_generation_running
+                .store(false, Ordering::Release);
+            self.cluster_rescan_requested.fetch_add(1, Ordering::AcqRel);
         }
         if self.generation_running {
             context.request_repaint_after(Duration::from_millis(50));
         }
+    }
+
+    fn cluster_section(&mut self, ui: &mut egui::Ui) {
+        ui.group(|ui| {
+            Self::section_title(
+                ui,
+                "USB cluster",
+                "Wired ADB worker nodes; automatic standalone/cluster switching",
+            );
+            // Clone: the section mutates self below (stop button,
+            // rescan button) while reading the snapshot.
+            let snapshot = self.cluster_snapshot.clone();
+            kv(ui, "Mode", &cluster::cluster_badge_text(&snapshot));
+            ui.label(&snapshot.note);
+            if snapshot.pending_mode.is_some() && self.generation_running {
+                ui.label("A mode switch is waiting for the running generation to finish. It will apply automatically; stopping the generation applies it sooner.");
+                if ui.button("Stop generation & switch now").clicked() {
+                    self.stop_generation();
+                }
+            }
+            if snapshot.nodes.is_empty() {
+                ui.label("No USB network interface or ADB device is visible. Plug in an Android/ChromeOS device with USB debugging on, or connect a USB tether.");
+            } else {
+                for node in &snapshot.nodes {
+                    let mut line = format!(
+                        "• {} ({}): {} — {}",
+                        node.label,
+                        node.kind.label(),
+                        node.state.label(),
+                        node.detail
+                    );
+                    if let Some(worker) = &node.worker {
+                        line.push_str(&format!(
+                            " Worker reports {} · {} cores · {} MiB RAM.",
+                            worker.model,
+                            worker.cores,
+                            worker.mem_total_kib / 1024
+                        ));
+                    }
+                    ui.label(line);
+                }
+            }
+            kv(
+                ui,
+                "adb",
+                if snapshot.adb_installed {
+                    "installed"
+                } else {
+                    "not installed — USB clustering needs the android-tools-adb package"
+                },
+            );
+            kv(
+                ui,
+                "Worker binary",
+                &match cluster::find_worker_binary() {
+                    Some(path) => format!("installed at {}", path.display()),
+                    None => "not installed — devices are detected but no worker is pushed (see docs/USB_CLUSTERING.md)".to_string(),
+                },
+            );
+            if ui.button("Rescan now").clicked() {
+                self.cluster_rescan_requested
+                    .fetch_add(1, Ordering::AcqRel);
+            }
+            ui.small("Generation still runs locally in both modes. The worker protocol (v1) is ping/info/shutdown only; inference offload is not built yet. Unplugging a device stops its worker and removes the pushed binary; a running generation is never killed by a plug/unplug event.");
+        });
     }
 
     fn delete_confirmation_dialog(&mut self, context: &egui::Context) {
@@ -1161,6 +1728,14 @@ impl ApplianceApp {
                     self.snapshot = hardware::detect();
                 }
                 ui.label(
+                    egui::RichText::new(format!(
+                        "● {}",
+                        cluster::cluster_badge_text(&self.cluster_snapshot)
+                    ))
+                    .strong()
+                    .color(cluster_badge_color(&self.cluster_snapshot)),
+                );
+                ui.label(
                     egui::RichText::new("PROTOTYPE • HOST ONLY")
                         .color(egui::Color32::from_rgb(243, 185, 85)),
                 );
@@ -1221,6 +1796,8 @@ impl ApplianceApp {
                 }
             });
         });
+
+        self.cluster_section(ui);
 
         ui.add_space(12.0);
         ui.group(|ui| {
@@ -1432,6 +2009,9 @@ impl ApplianceApp {
             ui.collapsing("Hugging Face GGUF browser (public metadata)", |ui| {
                 self.hugging_face_browser(ui);
             });
+            ui.collapsing("Format SD card for swap (destroys all data on the card)", |ui| {
+                self.sd_format_panel(ui);
+            });
             if let Some(result) = &self.inspection {
                 match result {
                     Ok(model) => {
@@ -1517,6 +2097,39 @@ impl ApplianceApp {
                         if let Some(version) = model.metadata.quantization_version {
                             kv(ui, "GGUF quantization format version", &version.to_string());
                         }
+                        if let Some(topology) = &model.topology {
+                            kv(
+                                ui,
+                                "Mixture of Experts (topology report)",
+                                &if topology.is_moe {
+                                    match topology.expert_count {
+                                        Some(count) => format!(
+                                            "Yes — about {count} experts (estimate from *_exps* tensor names/dimensions; {} expert tensor(s))",
+                                            topology.expert_tensor_count
+                                        ),
+                                        None => format!(
+                                            "Yes — expert count unknown ({} expert tensor(s))",
+                                            topology.expert_tensor_count
+                                        ),
+                                    }
+                                } else {
+                                    "No".to_string()
+                                },
+                            );
+                            kv(
+                                ui,
+                                "Tensor data starts 4 KiB-aligned",
+                                &format!(
+                                    "{} (data section starts at byte {})",
+                                    if topology.data_start_aligned_4096 {
+                                        "Yes"
+                                    } else {
+                                        "No"
+                                    },
+                                    topology.data_start_offset
+                                ),
+                            );
+                        }
                         ui.small("These are file-declared metadata values, not runtime settings or proof of backend support. Missing or unrecognized fields remain unknown.");
                         if let Some(profile) = model.profile {
                             ui.separator();
@@ -1560,6 +2173,7 @@ impl ApplianceApp {
                 "Multi-turn text continuity; each message uses a fresh backend run",
             );
             kv(ui, "Selected backend", &self.generation_backend_label);
+            kv(ui, "Context backend", &self.generation_context_backend_label);
             let selected_path = Path::new(self.model_path.trim());
             let selected_inspection = self
                 .inspection
@@ -1637,6 +2251,208 @@ impl ApplianceApp {
                 } else if ui.button("Send on CPU").clicked() {
                     self.start_generation();
                 }
+            });
+            ui.group(|ui| {
+                ui.label(egui::RichText::new("Generation requests (not guarantees)").strong());
+                ui.small("These are requests passed to llama.cpp; the runtime or model may ignore them. Nothing here is a measured speed or quality claim.");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::Slider::new(&mut self.gpu_layers, 0..=inference::MAX_GPU_LAYERS)
+                            .text("GPU layers requested (0 = CPU only)"),
+                    );
+                    ui.add(
+                        egui::Slider::new(&mut self.micro_batch, 64..=128)
+                            .step_by(64.0)
+                            .text("Micro-batch (64 or 128)"),
+                    );
+                    ui.checkbox(&mut self.flash_attention, "Flash attention requested");
+                });
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_label("K cache type")
+                        .selected_text(&self.cache_type_k)
+                        .show_ui(ui, |ui| {
+                            for cache_type in inference::ALLOWED_CACHE_TYPES {
+                                ui.selectable_value(
+                                    &mut self.cache_type_k,
+                                    (*cache_type).to_string(),
+                                    *cache_type,
+                                );
+                            }
+                        });
+                    egui::ComboBox::from_label("V cache type")
+                        .selected_text(&self.cache_type_v)
+                        .show_ui(ui, |ui| {
+                            for cache_type in inference::ALLOWED_CACHE_TYPES {
+                                ui.selectable_value(
+                                    &mut self.cache_type_v,
+                                    (*cache_type).to_string(),
+                                    *cache_type,
+                                );
+                            }
+                        });
+                    ui.checkbox(
+                        &mut self.safe_cache_types,
+                        "Use safe q4_0 cache for K and V (try this if iq4_nl fails)",
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::Slider::new(&mut self.cache_reuse, 0..=4096)
+                            .text("Prompt-cache reuse (llama-server only; held, not sent to llama-cli)"),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Context state folder (under your home folder; blank = default)");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.slot_save_path)
+                            .hint_text("e.g. /home/appliance/context-state")
+                            .desired_width(320.0),
+                    );
+                });
+                let backend_preview = context::select_context_backend(
+                    self.inspection
+                        .as_ref()
+                        .and_then(|result| result.as_ref().ok())
+                        .and_then(|model| model.metadata.architecture.as_deref()),
+                    if self.slot_save_path.trim().is_empty() {
+                        None
+                    } else {
+                        Some(PathBuf::from(self.slot_save_path.trim()))
+                    },
+                    &self.cache_type_k,
+                    &self.cache_type_v,
+                    self.cache_reuse,
+                );
+                ui.small(format!(
+                    "Context backend for the selected model: {}.",
+                    backend_preview.description()
+                ));
+            });
+            ui.group(|ui| {
+                ui.label(egui::RichText::new("Experimental pillars (opt-in)").strong());
+                ui.small("Each option is off by default and maps to a flag verified against the pinned llama.cpp v1.1.0 CLI. A wrong option cannot wedge generation: if the backend rejects a pillar flag, the run is retried once without any pillar option. Nothing here is a measured speed or quality claim.");
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_label("Speculative decoding")
+                        .selected_text(match self.speculative {
+                            inference::SpeculativeMode::None => "Off",
+                            inference::SpeculativeMode::NgramSimple => "N-gram (no draft model)",
+                            inference::SpeculativeMode::DraftSimple => "Draft model",
+                            inference::SpeculativeMode::DraftMtp => "Draft model (MTP head)",
+                            inference::SpeculativeMode::DraftEagle3 => "Draft model (EAGLE3 head)",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.speculative,
+                                inference::SpeculativeMode::None,
+                                "Off",
+                            );
+                            ui.selectable_value(
+                                &mut self.speculative,
+                                inference::SpeculativeMode::NgramSimple,
+                                "N-gram (no draft model)",
+                            );
+                            ui.selectable_value(
+                                &mut self.speculative,
+                                inference::SpeculativeMode::DraftSimple,
+                                "Draft model",
+                            );
+                            ui.selectable_value(
+                                &mut self.speculative,
+                                inference::SpeculativeMode::DraftMtp,
+                                "Draft model (MTP head)",
+                            );
+                            ui.selectable_value(
+                                &mut self.speculative,
+                                inference::SpeculativeMode::DraftEagle3,
+                                "Draft model (EAGLE3 head)",
+                            );
+                        });
+                    ui.add(
+                        egui::Slider::new(&mut self.draft_n_max, 1..=inference::MAX_DRAFT_N_MAX)
+                            .text("Draft tokens per step"),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Draft model GGUF (smaller, same vocabulary)");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.draft_model)
+                            .hint_text("e.g. /media/models/Qwen3-0.6B-Q8_0.gguf")
+                            .desired_width(320.0),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Grammar file (BNF, at most 64 KiB)");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.grammar_file)
+                            .hint_text("e.g. /home/appliance/grammar.gbnf")
+                            .desired_width(320.0),
+                    );
+                    ui.checkbox(
+                        &mut self.direct_io,
+                        "Direct I/O load (only sent when the O_DIRECT probe passes for the model file)",
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Control-vector file (GGUF)");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.control_vector)
+                            .hint_text("optional steering-vector file")
+                            .desired_width(260.0),
+                    );
+                    ui.label("Scale (blank = unscaled)");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.control_vector_scale)
+                            .hint_text("e.g. 1.0")
+                            .desired_width(80.0),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Tensor override (<pattern>=<buffer type>,...)");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.override_tensor)
+                            .hint_text("e.g. blk.0.ffn_.*_exps.=CPU")
+                            .desired_width(320.0),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.cpu_moe, "Keep all MoE experts on CPU");
+                    ui.add(
+                        egui::Slider::new(&mut self.n_cpu_moe, 0..=128)
+                            .text("MoE layers on CPU (0 = unset)"),
+                    );
+                    ui.add(
+                        egui::Slider::new(&mut self.moe_cache_mib, 0..=4096)
+                            .step_by(64.0)
+                            .text("MoE cache MiB (0 = unset)"),
+                    );
+                    ui.add(
+                        egui::Slider::new(&mut self.moe_cache_cpu_share, 0.0..=1.0)
+                            .text("MoE cache CPU share (0 = unset)"),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("LoRA adapter (GGUF, same-base only)");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.lora)
+                            .hint_text("optional adapter file")
+                            .desired_width(260.0),
+                    );
+                    ui.label("Scale (blank = unscaled)");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.lora_scale)
+                            .hint_text("e.g. 1.0")
+                            .desired_width(80.0),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("RPC workers (explicitly paired wired workers only)");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.rpc_servers)
+                            .hint_text("e.g. 192.168.1.2:50052")
+                            .desired_width(320.0),
+                    );
+                });
+                ui.small("Speculative decoding, grammar files, steering vectors, LoRA adapters and RPC workers all need matching files or a paired worker; the app checks the files exist before starting, but it cannot check that a draft model matches the target's vocabulary or that an adapter matches its base.");
             });
             ui.label(
                 egui::RichText::new(&self.generation_status).color(
@@ -1745,6 +2561,7 @@ impl ApplianceApp {
 
 impl eframe::App for ApplianceApp {
     fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
+        self.start_cluster_supervisor();
         self.poll_app_events(context);
         self.poll_generation(context);
         let dropped_path = context.input(|input| {
@@ -2006,6 +2823,19 @@ fn display_feature(value: Option<bool>) -> &'static str {
         Some(true) => "Yes",
         Some(false) => "No",
         None => "Unknown",
+    }
+}
+
+/// Header badge colour: green in cluster mode, amber while a switch
+/// is pending, grey standalone.
+fn cluster_badge_color(snapshot: &ClusterSnapshot) -> egui::Color32 {
+    use crate::cluster::ClusterMode;
+    if snapshot.pending_mode.is_some() {
+        egui::Color32::from_rgb(243, 185, 85)
+    } else if snapshot.mode == ClusterMode::Cluster {
+        egui::Color32::from_rgb(120, 200, 120)
+    } else {
+        egui::Color32::from_rgb(170, 170, 170)
     }
 }
 

@@ -35,6 +35,8 @@ pub struct GgufMetadata {
     pub attention_head_count_kv: Option<u64>,
     pub declared_file_type: Option<u32>,
     pub quantization_version: Option<u32>,
+    /// `general.alignment` when declared (GGUF default is 32 when absent).
+    pub alignment: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,6 +113,227 @@ pub fn inspect_file_with_tensor_type_counts(
     inspect_open_file_with_tensor_type_counts(file)
 }
 
+/// Tensor-data layout needed to judge O_DIRECT alignment, without reading
+/// any tensor weights. `tensors` holds (name, offset relative to the data
+/// section); the absolute file offset of a tensor is
+/// `data_start_offset + relative_offset`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TensorDataLayout {
+    /// Effective alignment: `general.alignment` when declared, else the
+    /// GGUF default of 32.
+    pub alignment: u64,
+    /// File offset where the tensor data section starts (first offset at
+    /// or after the tensor descriptors, rounded up to `alignment`).
+    pub data_start_offset: u64,
+    pub tensors: Vec<(String, u64)>,
+}
+
+/// Inspect the GGUF header, selected metadata and tensor descriptors and
+/// report each tensor's relative data offset plus the data-section start.
+/// The scan seeks over names, dimensions and offsets; it never reads tensor
+/// weights and never writes to the file.
+pub fn inspect_tensor_layout(path: &Path) -> Result<TensorDataLayout, GgufError> {
+    let file = std::fs::File::open(path).map_err(|error| GgufError::Io(error.to_string()))?;
+    let size = file
+        .metadata()
+        .map_err(|error| GgufError::Io(error.to_string()))?
+        .len();
+    let mut reader = io::BufReader::new(file);
+    let header = read_header(&mut reader)?;
+    let metadata = read_metadata(&mut reader, &header, size)?;
+    let alignment = metadata.alignment.filter(|value| *value > 0).unwrap_or(32);
+    let tensors = read_tensor_offsets(&mut reader, &header, size)?;
+    let after_descriptors = reader
+        .stream_position()
+        .map_err(|error| GgufError::Io(error.to_string()))?;
+    let data_start_offset = after_descriptors
+        .checked_add(alignment.saturating_sub(1))
+        .and_then(|value| {
+            value
+                .checked_div(alignment)
+                .map(|quotient| quotient * alignment)
+        })
+        .ok_or_else(|| {
+            GgufError::InvalidMetadata("tensor data start offset arithmetic overflowed".into())
+        })?;
+    if data_start_offset > size {
+        return Err(GgufError::InvalidMetadata(
+            "tensor data section starts beyond the end of the file".to_string(),
+        ));
+    }
+    Ok(TensorDataLayout {
+        alignment,
+        data_start_offset,
+        tensors,
+    })
+}
+
+fn read_tensor_offsets<R: Read + Seek>(
+    reader: &mut R,
+    header: &GgufHeader,
+    file_len: u64,
+) -> Result<Vec<(String, u64)>, GgufError> {
+    Ok(read_tensor_descriptors(reader, header, file_len)?
+        .into_iter()
+        .map(|descriptor| (descriptor.name, descriptor.relative_offset))
+        .collect())
+}
+
+/// One tensor descriptor: name, dimension sizes, GGML type id, and offset
+/// relative to the tensor data section. Weights are never read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TensorDescriptor {
+    pub name: String,
+    pub dims: Vec<u64>,
+    pub type_id: u32,
+    pub relative_offset: u64,
+}
+
+fn read_tensor_descriptors<R: Read + Seek>(
+    reader: &mut R,
+    header: &GgufHeader,
+    file_len: u64,
+) -> Result<Vec<TensorDescriptor>, GgufError> {
+    if header.tensor_count > MAX_TENSOR_COUNT {
+        return Err(GgufError::InvalidMetadata(format!(
+            "tensor descriptor count {} exceeds the safety limit of {MAX_TENSOR_COUNT}",
+            header.tensor_count
+        )));
+    }
+    let mut tensors = Vec::with_capacity(header.tensor_count.min(1024) as usize);
+    for _ in 0..header.tensor_count {
+        let name_length = read_u64(reader)?;
+        if name_length > MAX_TENSOR_NAME_LEN {
+            return Err(GgufError::InvalidMetadata(format!(
+                "tensor name length {name_length} exceeds the GGUF safety limit of {MAX_TENSOR_NAME_LEN} bytes"
+            )));
+        }
+        ensure_range(reader, name_length, file_len)?;
+        let mut name_bytes = vec![0_u8; name_length as usize];
+        reader
+            .read_exact(&mut name_bytes)
+            .map_err(|error| GgufError::Io(error.to_string()))?;
+        let name = String::from_utf8_lossy(&name_bytes).into_owned();
+
+        let dimensions = read_u32(reader)?;
+        if dimensions == 0 || dimensions > MAX_TENSOR_DIMS {
+            return Err(GgufError::InvalidMetadata(format!(
+                "tensor dimension count {dimensions} is outside the supported inspection bound 1..={MAX_TENSOR_DIMS}"
+            )));
+        }
+        let dimension_bytes = u64::from(dimensions).checked_mul(8).ok_or_else(|| {
+            GgufError::InvalidMetadata("tensor dimension byte length overflowed".to_string())
+        })?;
+        ensure_range(reader, dimension_bytes, file_len)?;
+        let mut dims = Vec::with_capacity(dimensions as usize);
+        for _ in 0..dimensions {
+            dims.push(read_u64(reader)?);
+        }
+
+        let type_id = read_u32(reader)?;
+        let relative_offset = read_u64(reader)?;
+        tensors.push(TensorDescriptor {
+            name,
+            dims,
+            type_id,
+            relative_offset,
+        });
+    }
+    Ok(tensors)
+}
+
+/// Per-file topology report (P07): shape from the GGUF header/metadata
+/// plus tensor-descriptor facts. Tensor weights are never read. The MoE
+/// expert count is an estimate derived from `*_exps*` tensor names and
+/// their third dimension; it is not a runtime guarantee.
+#[derive(Debug, Clone)]
+pub struct ModelTopology {
+    pub file_size_bytes: u64,
+    pub header: GgufHeader,
+    pub metadata: GgufMetadata,
+    pub tensor_type_counts: Vec<(u32, u64)>,
+    /// File offset where the tensor data section starts.
+    pub data_start_offset: u64,
+    /// Whether the data section starts on a 4 KiB boundary (relevant to
+    /// Direct I/O; not a guarantee the backend can use it).
+    pub data_start_aligned_4096: bool,
+    /// Result of the read-only 4 KiB O_DIRECT probe for this file.
+    pub direct_io_probe: ProbeStatus,
+    /// True when any tensor name marks a Mixture-of-Experts tensor
+    /// (`*_exps*`); dense models report false.
+    pub is_moe: bool,
+    /// Expert count estimated from the third dimension of `*_exps*`
+    /// tensors, when such a tensor carries three dimensions.
+    pub expert_count: Option<u64>,
+    /// How many `*_exps*` tensors were seen.
+    pub expert_tensor_count: u64,
+}
+
+/// Build the per-file topology report in one bounded scan: header,
+/// selected metadata, and tensor descriptors. Weights are never read.
+pub fn profile_topology(path: &Path) -> Result<ModelTopology, GgufError> {
+    let file = std::fs::File::open(path).map_err(|error| GgufError::Io(error.to_string()))?;
+    let size = file
+        .metadata()
+        .map_err(|error| GgufError::Io(error.to_string()))?
+        .len();
+    let mut reader = io::BufReader::new(file);
+    let header = read_header(&mut reader)?;
+    let metadata = read_metadata(&mut reader, &header, size)?;
+    let alignment = metadata.alignment.filter(|value| *value > 0).unwrap_or(32);
+    let descriptors = read_tensor_descriptors(&mut reader, &header, size)?;
+    let after_descriptors = reader
+        .stream_position()
+        .map_err(|error| GgufError::Io(error.to_string()))?;
+    let data_start_offset = after_descriptors
+        .checked_add(alignment.saturating_sub(1))
+        .and_then(|value| {
+            value
+                .checked_div(alignment)
+                .map(|quotient| quotient * alignment)
+        })
+        .ok_or_else(|| {
+            GgufError::InvalidMetadata("tensor data start offset arithmetic overflowed".into())
+        })?;
+    if data_start_offset > size {
+        return Err(GgufError::InvalidMetadata(
+            "tensor data section starts beyond the end of the file".to_string(),
+        ));
+    }
+    let mut tensor_type_counts = BTreeMap::<u32, u64>::new();
+    let mut expert_tensor_count = 0_u64;
+    let mut expert_count: Option<u64> = None;
+    for descriptor in &descriptors {
+        *tensor_type_counts.entry(descriptor.type_id).or_insert(0) += 1;
+        if descriptor.name.contains("_exps.") {
+            expert_tensor_count += 1;
+            if let Some(&count) = descriptor.dims.get(2) {
+                expert_count = Some(expert_count.map_or(count, |previous| previous.max(count)));
+            }
+        }
+    }
+    Ok(ModelTopology {
+        file_size_bytes: size,
+        header,
+        metadata,
+        tensor_type_counts: tensor_type_counts.into_iter().collect(),
+        data_start_offset,
+        data_start_aligned_4096: data_start_offset % DIRECT_IO_PROBE_LEN as u64 == 0,
+        direct_io_probe: probe_direct_io(path),
+        is_moe: expert_tensor_count > 0,
+        expert_count,
+        expert_tensor_count,
+    })
+}
+
+/// Whether the read-only O_DIRECT probe succeeds for this file. This is
+/// the gate for requesting `--load-mode dio`: the backend falls back to
+/// buffered reads on its own when Direct I/O fails, and the app retries
+/// without pillar flags if the backend rejects the flag outright.
+pub fn dio_available_for(path: &Path) -> bool {
+    probe_direct_io(path).available == Some(true)
+}
+
 /// Inspect an already-open GGUF file, allowing callers to validate and inspect the same file handle.
 pub fn inspect_open_file_with_tensor_type_counts(
     file: std::fs::File,
@@ -141,6 +364,7 @@ enum MetadataTarget {
     Architecture,
     DeclaredFileType,
     QuantizationVersion,
+    Alignment,
     ArchitectureField(String, ArchitectureField),
 }
 
@@ -157,6 +381,7 @@ fn metadata_target(key: &str) -> Option<MetadataTarget> {
         "general.architecture" => return Some(MetadataTarget::Architecture),
         "general.file_type" => return Some(MetadataTarget::DeclaredFileType),
         "general.quantization_version" => return Some(MetadataTarget::QuantizationVersion),
+        "general.alignment" => return Some(MetadataTarget::Alignment),
         _ => {}
     }
 
@@ -207,6 +432,7 @@ fn read_metadata<R: Read + Seek>(
     let mut architecture = None;
     let mut declared_file_type = None;
     let mut quantization_version = None;
+    let mut alignment = None;
     let mut architecture_fields = HashMap::new();
     let mut remaining_variable_items = MAX_VARIABLE_ARRAY_ITEMS;
 
@@ -221,6 +447,7 @@ fn read_metadata<R: Read + Seek>(
             Some(
                 MetadataTarget::DeclaredFileType
                 | MetadataTarget::QuantizationVersion
+                | MetadataTarget::Alignment
                 | MetadataTarget::ArchitectureField(_, _),
             ) if matches!(value_type, 0 | 2 | 4 | 10) => {
                 CapturedValue::Unsigned(read_unsigned_integer(reader, value_type)?)
@@ -257,6 +484,9 @@ fn read_metadata<R: Read + Seek>(
             }
             (Some(MetadataTarget::QuantizationVersion), CapturedValue::Unsigned(value)) => {
                 quantization_version = u32::try_from(value).ok();
+            }
+            (Some(MetadataTarget::Alignment), CapturedValue::Unsigned(value)) => {
+                alignment = Some(value);
             }
             (
                 Some(MetadataTarget::ArchitectureField(architecture, field)),
@@ -299,6 +529,7 @@ fn read_metadata<R: Read + Seek>(
         attention_head_count_kv,
         declared_file_type,
         quantization_version,
+        alignment,
     })
 }
 
@@ -866,6 +1097,108 @@ mod tests {
         assert!(matches!(
             read_tensor_type_counts(&mut Cursor::new(Vec::<u8>::new()), &header, 0),
             Err(GgufError::InvalidMetadata(_))
+        ));
+    }
+
+    fn push_tensor(bytes: &mut Vec<u8>, name: &str, dims: &[u64], type_id: u32, offset: u64) {
+        push_string(bytes, name);
+        bytes.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+        for dim in dims {
+            bytes.extend_from_slice(&dim.to_le_bytes());
+        }
+        bytes.extend_from_slice(&type_id.to_le_bytes());
+        bytes.extend_from_slice(&offset.to_le_bytes());
+    }
+
+    fn topology_fixture_bytes(moe: bool) -> Vec<u8> {
+        let entries: [(&str, u32, Vec<u8>); 6] = [
+            ("general.architecture", 8, string_value("llama")),
+            ("llama.context_length", 4, unsigned_value(1024, 4)),
+            ("llama.embedding_length", 4, unsigned_value(64, 4)),
+            ("llama.block_count", 4, unsigned_value(2, 4)),
+            ("llama.attention.head_count", 4, unsigned_value(4, 4)),
+            ("llama.attention.head_count_kv", 4, unsigned_value(2, 4)),
+        ];
+        let mut bytes = header_bytes(3, 2, entries.len() as u64).to_vec();
+        for (key, value_type, value) in entries {
+            push_key(&mut bytes, key);
+            bytes.extend_from_slice(&value_type.to_le_bytes());
+            bytes.extend_from_slice(&value);
+        }
+        push_tensor(&mut bytes, "token_embd.weight", &[64, 128], 0, 0);
+        if moe {
+            push_tensor(
+                &mut bytes,
+                "blk.0.ffn_gate_inp_exps.weight",
+                &[32, 64, 8],
+                12,
+                4096,
+            );
+        } else {
+            push_tensor(&mut bytes, "blk.0.ffn_gate_inp.weight", &[32, 64], 12, 4096);
+        }
+        // The O_DIRECT probe needs at least one 4 KiB block to read.
+        bytes.resize(8192, 0);
+        bytes
+    }
+
+    fn write_topology_fixture(moe: bool) -> (std::path::PathBuf, Vec<u8>) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "stanbeyond-topology-test-{}-{sequence}.gguf",
+            std::process::id()
+        ));
+        let bytes = topology_fixture_bytes(moe);
+        std::fs::write(&path, &bytes).unwrap();
+        (path, bytes)
+    }
+
+    #[test]
+    fn topology_profiler_reports_shape_counts_and_alignment_without_reading_weights() {
+        let (path, bytes) = write_topology_fixture(false);
+        let topology = profile_topology(&path).unwrap();
+        assert!(dio_available_for(&path));
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(topology.file_size_bytes, bytes.len() as u64);
+        assert_eq!(topology.metadata.architecture.as_deref(), Some("llama"));
+        assert_eq!(topology.metadata.block_count, Some(2));
+        assert_eq!(topology.metadata.attention_head_count, Some(4));
+        assert_eq!(topology.metadata.attention_head_count_kv, Some(2));
+        assert_eq!(topology.metadata.embedding_length, Some(64));
+        assert_eq!(topology.metadata.context_length, Some(1024));
+        assert_eq!(topology.tensor_type_counts, vec![(0, 1), (12, 1)]);
+        assert_eq!(
+            topology.data_start_aligned_4096,
+            topology.data_start_offset.is_multiple_of(4096)
+        );
+        assert!(!topology.is_moe);
+        assert_eq!(topology.expert_count, None);
+        assert_eq!(topology.expert_tensor_count, 0);
+        assert_eq!(topology.direct_io_probe.available, Some(true));
+    }
+
+    #[test]
+    fn topology_profiler_detects_moe_experts_from_tensor_names_and_dims() {
+        let (path, _) = write_topology_fixture(true);
+        let topology = profile_topology(&path).unwrap();
+        assert!(dio_available_for(&path));
+        let _ = std::fs::remove_file(&path);
+        assert!(topology.is_moe);
+        assert_eq!(topology.expert_count, Some(8));
+        assert_eq!(topology.expert_tensor_count, 1);
+        assert_eq!(topology.tensor_type_counts, vec![(0, 1), (12, 1)]);
+    }
+
+    #[test]
+    fn dio_gate_is_closed_for_missing_files() {
+        assert!(!dio_available_for(Path::new(
+            "/definitely/not/a/model.gguf"
+        )));
+        assert!(matches!(
+            profile_topology(Path::new("/definitely/not/a/model.gguf")),
+            Err(GgufError::Io(_))
         ));
     }
 }

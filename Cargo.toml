@@ -23,3 +23,10 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = true
+
+[workspace]
+# The Android worker is a separate member so its cross-build only
+# compiles std + serde_json: building it inside the GUI package
+# would drag eframe/winit/android-activity into the Android target,
+# which does not compile there.
+members = [".", "worker"]

@@ -1,0 +1,5 @@
+# When a USB block partition appears, mount it read-only at
+# /mnt/usb_models for mmap GGUF use. The helper mounts only the first
+# such device (it skips if the mountpoint is already in use), refuses
+# swap and signature-less devices, and never writes to the USB device.
+ACTION=="add", SUBSYSTEM=="block", ENV{DEVTYPE}=="partition", ENV{ID_BUS}=="usb", TAG+="systemd", ENV{SYSTEMD_WANTS}="stanbeyond-usb-mount@%k.service"

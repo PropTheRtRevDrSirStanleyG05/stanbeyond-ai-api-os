@@ -22,6 +22,51 @@ pub struct ModelEntry {
     pub path: PathBuf,
     pub file_name: String,
     pub size_bytes: u64,
+    /// Latency tier of the storage the file sits on (P03). The library
+    /// scan reports `Unknown`: the library directory's device is not
+    /// classified here. Mounted-drive discovery reports the tier of the
+    /// volume the file was found on.
+    pub storage_tier: StorageTier,
+}
+
+/// Latency tier of a block device, classified from its `/dev` node name
+/// (P03). This is a label for placement decisions, not a measured
+/// latency: on the HP Stream the internal eMMC is `mmcblk0`, a
+/// microSD card is `mmcblk1` or later, and USB-attached storage
+/// appears as `sd*`/`nvme*`. Anything else is `Unknown`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageTier {
+    Internal,
+    SdCard,
+    Usb,
+    Unknown,
+}
+
+impl StorageTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StorageTier::Internal => "internal",
+            StorageTier::SdCard => "sd_card",
+            StorageTier::Usb => "usb",
+            StorageTier::Unknown => "unknown",
+        }
+    }
+}
+
+/// Classify a `/dev` source path (or bare device node name) into a
+/// latency tier. Names that do not match a known pattern are `Unknown`
+/// rather than guessed.
+pub fn storage_tier_for_source(source: &str) -> StorageTier {
+    let node = source.rsplit('/').next().unwrap_or(source);
+    if node == "mmcblk0" || node.starts_with("mmcblk0p") {
+        StorageTier::Internal
+    } else if node.starts_with("mmcblk") {
+        StorageTier::SdCard
+    } else if node.starts_with("sd") || node.starts_with("nvme") {
+        StorageTier::Usb
+    } else {
+        StorageTier::Unknown
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +74,7 @@ pub struct MountedVolume {
     pub source: String,
     pub mount_point: PathBuf,
     pub file_system: String,
+    pub storage_tier: StorageTier,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,6 +182,7 @@ pub fn scan_library(directory: &Path) -> Result<Vec<ModelEntry>, String> {
             file_name: entry.file_name().to_string_lossy().into_owned(),
             path,
             size_bytes: metadata.len(),
+            storage_tier: StorageTier::Unknown,
         });
     }
     models.sort_by(|left, right| {
@@ -202,6 +249,7 @@ fn model_entry(path: &Path) -> Result<ModelEntry, String> {
             .unwrap_or_else(|| path.display().to_string()),
         path: path.to_path_buf(),
         size_bytes: metadata.len(),
+        storage_tier: StorageTier::Unknown,
     })
 }
 
@@ -233,8 +281,10 @@ pub(crate) fn parse_mounts(contents: &str) -> Vec<MountedVolume> {
         if !source.starts_with("/dev/") || !is_user_media_mount(&mount_point) {
             continue;
         }
+        let source = decode_mount_field(source).to_string_lossy().into_owned();
         volumes.push(MountedVolume {
-            source: decode_mount_field(source).to_string_lossy().into_owned(),
+            storage_tier: storage_tier_for_source(&source),
+            source,
             mount_point,
             file_system: file_system.to_string(),
         });
@@ -681,6 +731,40 @@ mod tests {
         );
         assert_eq!(volumes[0].source, "/dev/sda1");
         assert_eq!(volumes[1].mount_point, PathBuf::from("/mnt/models"));
+    }
+
+    #[test]
+    fn storage_tier_classifies_devices_from_their_dev_node_names() {
+        assert_eq!(
+            storage_tier_for_source("/dev/mmcblk0"),
+            StorageTier::Internal
+        );
+        assert_eq!(
+            storage_tier_for_source("/dev/mmcblk0p1"),
+            StorageTier::Internal
+        );
+        assert_eq!(
+            storage_tier_for_source("/dev/mmcblk1p1"),
+            StorageTier::SdCard
+        );
+        assert_eq!(storage_tier_for_source("/dev/mmcblk2"), StorageTier::SdCard);
+        assert_eq!(storage_tier_for_source("/dev/sda1"), StorageTier::Usb);
+        assert_eq!(storage_tier_for_source("/dev/nvme0n1p2"), StorageTier::Usb);
+        assert_eq!(storage_tier_for_source("/dev/loop0"), StorageTier::Unknown);
+        assert_eq!(storage_tier_for_source(""), StorageTier::Unknown);
+    }
+
+    #[test]
+    fn mount_parser_labels_each_volume_with_its_storage_tier() {
+        let mounts = concat!(
+            "/dev/mmcblk0p2 / ext4 rw,relatime 0 0\n",
+            "/dev/mmcblk1p1 /media/appliance/sdcard vfat rw,relatime 0 0\n",
+            "/dev/sda1 /media/appliance/usb ext4 rw,relatime 0 0\n",
+        );
+        let volumes = parse_mounts(mounts);
+        assert_eq!(volumes.len(), 2);
+        assert_eq!(volumes[0].storage_tier, StorageTier::SdCard);
+        assert_eq!(volumes[1].storage_tier, StorageTier::Usb);
     }
 
     #[test]

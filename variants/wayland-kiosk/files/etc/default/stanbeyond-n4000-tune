@@ -1,0 +1,7 @@
+# Opt-in RAPL power-limit raise for the N4000 tuning service.
+# Both values are empty by default: the N4000 is a 6W fanless part and the
+# chats give no PL1/PL2 values, so no limit is raised unless the owner sets
+# one here (microwatts). Raising limits on this hardware risks thermal
+# throttling; only set these after checking temperatures on the laptop.
+#STANBEYOND_RAPL_PL1_UW=
+#STANBEYOND_RAPL_PL2_UW=

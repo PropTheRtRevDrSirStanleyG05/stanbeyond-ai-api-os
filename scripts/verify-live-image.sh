@@ -6,7 +6,7 @@ if [[ $# -ne 1 || ! -f "$1" ]]; then
     exit 2
 fi
 iso="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
-for tool in xorriso unsquashfs; do
+for tool in xorriso unsquashfs file; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "Missing required command: $tool" >&2
         exit 2
@@ -61,6 +61,9 @@ for expected in \
     usr/local/bin/stanbeyond-ai-appliance \
     usr/local/bin/llama-cli \
     usr/local/bin/llama-cli-sse42 \
+    usr/local/bin/llama-cli-goldmont \
+    usr/local/bin/llama-cli-vulkan \
+    usr/share/stanbeyond/ai_worker \
     usr/bin/curl \
     usr/share/doc/stanbeyond-ai-appliance/MODEL_PROFILES.md \
     usr/share/doc/stanbeyond-ai-appliance/llama.cpp/BUILD-INFO.txt \
@@ -78,11 +81,26 @@ for expected in \
     fi
 done
 
+unsquashfs -cat "$tmpdir/filesystem.squashfs" usr/share/stanbeyond/ai_worker >"$tmpdir/ai-worker"
+if ! file "$tmpdir/ai-worker" | grep -Fq "ARM aarch64"; then
+    echo "The staged Android worker is not an ARM aarch64 ELF:" >&2
+    file "$tmpdir/ai-worker" >&2
+    exit 1
+fi
+if ! file "$tmpdir/ai-worker" | grep -Fq "stripped"; then
+    echo "The staged Android worker is not stripped." >&2
+    exit 1
+fi
+
 unsquashfs -cat "$tmpdir/filesystem.squashfs" usr/share/doc/stanbeyond-ai-appliance/llama.cpp/BUILD-INFO.txt >"$tmpdir/llama-build-info.txt"
 grep -Fq 'Bundled runtime: llama.cpp v1.1.0' "$tmpdir/llama-build-info.txt"
 grep -Fq '171527522610996f5f0acf12334e185156ca8f44' "$tmpdir/llama-build-info.txt"
 grep -Fq 'Portable fallback: generic x86-64/SSE2 CLI at /usr/local/bin/llama-cli' "$tmpdir/llama-build-info.txt"
 grep -Fq 'Optional x86 variant: /usr/local/bin/llama-cli-sse42' "$tmpdir/llama-build-info.txt"
+grep -Fq 'Goldmont Plus variant: /usr/local/bin/llama-cli-goldmont' "$tmpdir/llama-build-info.txt"
+grep -Fq 'Vulkan variant: /usr/local/bin/llama-cli-vulkan' "$tmpdir/llama-build-info.txt"
+grep -Fq 'Selection order (when the file exists and the CPU reports the required features): llama-cli-goldmont, then llama-cli-sse42, then the generic llama-cli fallback.' "$tmpdir/llama-build-info.txt"
+grep -Fq 'has no AVX' "$tmpdir/llama-build-info.txt"
 unsquashfs -cat "$tmpdir/filesystem.squashfs" usr/share/doc/stanbeyond-ai-appliance/llama.cpp/third-party/LICENSE >"$tmpdir/llama-license.txt"
 grep -Fq 'MIT License' "$tmpdir/llama-license.txt"
 unsquashfs -cat "$tmpdir/filesystem.squashfs" usr/share/doc/stanbeyond-ai-appliance/MODEL_PROFILES.md >"$tmpdir/model-profiles.txt"
@@ -113,6 +131,7 @@ for expected in \
     'Qwen3.5-9B' \
     'Use the existing file path directly; keep the drive mounted while using it.' \
     'llama-cli-sse42' \
+    'llama-cli-goldmont' \
     'Confirm local model deletion' \
     'This removes only this regular .gguf file directly inside the app library.' \
     'Save to existing folder you choose' \

@@ -1,4 +1,5 @@
 use crate::api;
+use crate::sd_format;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::error::Error;
@@ -20,6 +21,14 @@ const COMPLETION_ARGUMENTS: &[&str] = &[
     "temperature",
     "top_p",
     "top_k",
+    "gpu_layers",
+    "micro_batch",
+    "flash_attention",
+    "cache_type_k",
+    "cache_type_v",
+    "safe_cache_types",
+    "cache_reuse",
+    "slot_save_path",
     "response_format",
 ];
 
@@ -489,6 +498,33 @@ fn initialize(id: Value, params: &Map<String, Value>, session: &mut Session) -> 
     ))
 }
 
+/// The experimental-pillar options for `complete_local_model`, kept as
+/// a separate `json!` literal so the tool definition stays below the
+/// macro recursion limit. Merged into the tool's input schema by
+/// `tool_definitions`.
+fn pillar_completion_properties() -> serde_json::Map<String, Value> {
+    json!({
+        "speculative": {"type": "string", "enum": ["none", "ngram-simple", "draft-simple", "draft-mtp", "draft-eagle3"], "description": "Speculative decoding mode. Default none. Draft modes need draft_model; draft-mtp and draft-eagle3 need a matching MTP/EAGLE3 draft-head file."},
+        "draft_model": {"type": "string", "description": "Draft model GGUF path for draft-based speculative modes. Must be a smaller same-vocabulary GGUF."},
+        "draft_n_max": {"type": "integer", "minimum": 1, "maximum": 16, "description": "Tokens drafted per speculative step. Default 3."},
+        "grammar_file": {"type": "string", "description": "BNF grammar file for constrained decoding (--grammar-file). At most 64 KiB."},
+        "direct_io": {"type": "boolean", "description": "Request Direct I/O layer streaming (--load-mode dio). Only sent when the read-only O_DIRECT probe succeeds for the model file."},
+        "control_vector": {"type": "string", "description": "Activation-steering vector file (GGUF)."},
+        "control_vector_scale": {"type": "number", "minimum": 0, "maximum": 10, "description": "Optional scale for the control vector; sends --control-vector-scaled FILE:SCALE."},
+        "override_tensor": {"type": "string", "description": "Static tensor placement (--override-tensor <pattern>=<buffer type>,...). The buffer type must be a name the backend enumerates, for example CPU."},
+        "cpu_moe": {"type": "boolean", "description": "Keep all MoE expert weights on the CPU (--cpu-moe)."},
+        "n_cpu_moe": {"type": "integer", "minimum": 0, "maximum": 999, "description": "Keep the MoE weights of the first N layers on the CPU (--n-cpu-moe)."},
+        "moe_cache_mib": {"type": "integer", "minimum": 0, "maximum": 65536, "description": "GPU cache size in MiB for CPU-kept MoE experts (--moe-cache-mib)."},
+        "moe_cache_cpu_share": {"type": "number", "minimum": 0, "maximum": 1, "description": "Share of MoE cache misses the CPU computes from host experts (--moe-cache-cpu-share)."},
+        "lora": {"type": "string", "description": "LoRA adapter file (GGUF, same-base only)."},
+        "lora_scale": {"type": "number", "minimum": 0, "maximum": 10, "description": "Optional scale for the LoRA adapter; sends --lora-scaled FILE:SCALE."},
+        "rpc_servers": {"type": "string", "description": "Explicitly paired wired RPC workers (--rpc host:port,...; at most 8). Generic Wi-Fi/RPC clustering is not supported."}
+    })
+    .as_object()
+    .expect("pillar completion properties literal is an object")
+    .clone()
+}
+
 fn tool_definitions(protocol_version: &str) -> Vec<Value> {
     let mut tools = vec![
         json!({
@@ -502,7 +538,7 @@ fn tool_definitions(protocol_version: &str) -> Vec<Value> {
         }),
         json!({
             "name": "inspect_local_model",
-            "description": "Read the bounded GGUF header, selected metadata, and tensor descriptor type counts from an existing local GGUF path. This does not read tensor weights or establish runtime compatibility, fit, quality, or speed.",
+            "description": "Read the bounded GGUF header, selected metadata, and tensor descriptor type counts from an existing local GGUF path, plus the import-time topology report (layers, heads, MoE expert estimate, tensor-type counts, data-section alignment, and the Direct I/O probe result). This does not read tensor weights or establish runtime compatibility, fit, quality, or speed.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -514,7 +550,7 @@ fn tool_definitions(protocol_version: &str) -> Vec<Value> {
         }),
         json!({
             "name": "complete_local_model",
-            "description": "Run one bounded, stateless completion with an existing local GGUF path. If the request supplies _meta.progressToken, the stdio server sends MCP progress notifications reporting cumulative output bytes (not tokens); notifications/cancelled stops the active generation through the existing backend stop path. The result includes machine-readable cache/context policy status distinguishing requested settings, backend expressibility, unsupported settings, and runtime behavior that remains unknown. Mounted-drive paths are used in place. Optional response_format supports text, JSON object, or strict JSON Schema output; JSON-constrained requests are rejected before generation if automatic routing selects Cera 0.7.5. llama.cpp supports only its JSON-schema converter subset. The server does not download weights or retain conversation history. The configured backend keeps llama.cpp as the default/fallback; Cera is used only when the application was built with its opt-in feature and the model passes its metadata gate.",
+            "description": "Run one bounded, stateless completion with an existing local GGUF path. If the request supplies _meta.progressToken, the stdio server sends MCP progress notifications reporting cumulative output bytes (not tokens); notifications/cancelled stops the active generation through the existing backend stop path. The result includes machine-readable cache/context policy status distinguishing requested settings, backend expressibility, unsupported settings, and runtime behavior that remains unknown. Mounted-drive paths are used in place. Optional response_format supports text, JSON object, or strict JSON Schema output; JSON-constrained requests are rejected before generation if automatic routing selects Cera 0.7.5. llama.cpp supports only its JSON-schema converter subset. The server does not download weights or retain conversation history. The configured backend keeps llama.cpp as the default/fallback; Cera is used only when the application was built with its opt-in feature and the model passes its metadata gate. Optional generation controls (gpu_layers, micro_batch, flash_attention, cache_type_k/v, safe_cache_types, cache_reuse, slot_save_path) are requests to the runtime, not guarantees; cache_reuse and slot_save_path are llama-server-only settings and are never passed to the llama-cli subprocess. The chosen context backend (Q4 KV cache or fixed-size .clm recurrent state) is reported in the cache/context policy. Optional experimental pillar options (speculative, draft_model, draft_n_max, grammar_file, direct_io, control_vector, control_vector_scale, override_tensor, cpu_moe, n_cpu_moe, moe_cache_mib, moe_cache_cpu_share, lora, lora_scale, rpc_servers) are off by default and individually toggleable; each maps to a flag verified against the pinned llama.cpp v1.1.0 CLI, and if the backend rejects a pillar flag the run is retried once without any pillar option. Direct I/O is only requested when the read-only O_DIRECT probe succeeds for the model file. RPC workers must be explicitly paired wired workers; generic Wi-Fi/RPC clustering is not supported.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -526,6 +562,14 @@ fn tool_definitions(protocol_version: &str) -> Vec<Value> {
                     "temperature": {"type": "number", "minimum": 0, "maximum": 2},
                     "top_p": {"type": "number", "minimum": 0.01, "maximum": 1},
                     "top_k": {"type": "integer", "minimum": 1, "maximum": 1000},
+                    "gpu_layers": {"type": "integer", "minimum": 0, "maximum": 99, "description": "GPU layers requested from llama.cpp (0 = CPU only). A request, not a guarantee."},
+                    "micro_batch": {"type": "integer", "enum": [64, 128], "description": "Physical micro-batch requested (--ub)."},
+                    "flash_attention": {"type": "boolean", "description": "Flash attention requested (-fa on/off)."},
+                    "cache_type_k": {"type": "string", "description": "K cache type requested (--cache-type-k). Default iq4_nl."},
+                    "cache_type_v": {"type": "string", "description": "V cache type requested (--cache-type-v). Default q4_0."},
+                    "safe_cache_types": {"type": "boolean", "description": "When true, use the safe q4_0/q4_0 KV pair instead of the requested pair."},
+                    "cache_reuse": {"type": "integer", "minimum": 0, "maximum": 65536, "description": "Prompt-cache reuse chunk size. llama-server-only; held, never passed to llama-cli."},
+                    "slot_save_path": {"type": "string", "description": "Context-state directory under the user's home folder; blank means the default. Never a system path."},
                     "response_format": {
                         "type": "object",
                         "description": "Optional structured output request. JSON Schema is limited to 8192 serialized bytes; llama.cpp supports its converter subset, and automatic Cera routing rejects constrained output before generation.",
@@ -575,7 +619,38 @@ fn tool_definitions(protocol_version: &str) -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        json!({
+            "name": "list_sd_devices",
+            "description": "List enumerated whole-disk block devices with their SD-format eligibility verdicts. Read-only: this tool never formats anything. Only a device the eligibility gate passes is eligible; the internal eMMC (/dev/mmcblk0), USB disks, NVMe drives, partitions, mounted devices, and partitioned cards are always listed as ineligible with reasons. Use format_sd_card_for_swap to format an eligible device.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "format_sd_card_for_swap",
+            "description": "Format ONE eligible removable microSD card as raw-block swap (wipefs + mkswap, no filesystem), then verify with blkid and ask the tiered-swap service to pick it up at priority 10. DESTROYS ALL DATA on the selected card. Requires the exact device path of a gate-eligible device (see list_sd_devices) and confirm exactly \"FORMAT\". Refuses the internal eMMC, USB/NVMe disks, partitions, mounted devices, and partitioned cards, and refuses without the confirm token. Never formats on insert or boot.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device": {"type": "string", "description": "Exact device path of an eligible SD card, e.g. \"/dev/mmcblk1\"."},
+                    "confirm": {"type": "string", "description": "Must be exactly \"FORMAT\"."}
+                },
+                "required": ["device", "confirm"],
+                "additionalProperties": false
+            }
+        }),
     ];
+    // tools[2] is complete_local_model: add the pillar options to its
+    // input schema (kept in a separate literal above for the macro
+    // recursion limit).
+    if let Some(properties) = tools[2]
+        .pointer_mut("/inputSchema/properties")
+        .and_then(Value::as_object_mut)
+    {
+        properties.extend(pillar_completion_properties());
+    }
     if protocol_version == PROTOCOL_VERSION {
         tools[2]["outputSchema"] = json!({
             "type": "object",
@@ -683,6 +758,45 @@ fn call_tool_for_protocol(params: &Map<String, Value>, supports_structured_conte
                 api::mounted_model_discovery_response(),
                 supports_structured_content,
             )
+        }
+        "list_sd_devices" => {
+            if !arguments.is_empty() {
+                return tool_error("list_sd_devices does not accept arguments.");
+            }
+            structured_tool_success(api::sd_devices_response(), supports_structured_content)
+        }
+        "format_sd_card_for_swap" => {
+            if let Some(unknown) = arguments
+                .keys()
+                .find(|key| key.as_str() != "device" && key.as_str() != "confirm")
+            {
+                return tool_error(format!(
+                    "Unsupported format_sd_card_for_swap argument `{unknown}`."
+                ));
+            }
+            let Some(device) = arguments.get("device").and_then(Value::as_str) else {
+                return tool_error(
+                    "format_sd_card_for_swap requires a string `device` path, e.g. \"/dev/mmcblk1\".",
+                );
+            };
+            let Some(confirm) = arguments.get("confirm").and_then(Value::as_str) else {
+                return tool_error(
+                    "format_sd_card_for_swap requires `confirm` to be exactly \"FORMAT\".",
+                );
+            };
+            match sd_format::format_sd_card(device, confirm) {
+                Ok(report) => structured_tool_success(
+                    json!({
+                        "device": report.device,
+                        "formatted": true,
+                        "swap_signature_verified": report.swap_signature_verified,
+                        "swap_active_after": report.swap_active_after,
+                        "steps": report.steps
+                    }),
+                    supports_structured_content,
+                ),
+                Err(error) => tool_error(error),
+            }
         }
         "get_host_capabilities" => {
             if !arguments.is_empty() {
@@ -944,7 +1058,7 @@ mod tests {
         )
         .unwrap();
         let tools = response["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 6);
+        assert_eq!(tools.len(), 8);
         assert_eq!(tools[0]["name"], "list_local_models");
         assert_eq!(tools[1]["name"], "inspect_local_model");
         assert_eq!(tools[1]["inputSchema"]["required"], json!(["model"]));
@@ -991,6 +1105,19 @@ mod tests {
             tools[5]["outputSchema"]["properties"]["object"]["const"],
             "mounted_model_discovery"
         );
+        assert_eq!(tools[6]["name"], "list_sd_devices");
+        assert_eq!(tools[6]["inputSchema"]["properties"], json!({}));
+        let sd_description = tools[6]["description"].as_str().unwrap();
+        assert!(sd_description.contains("never formats anything"));
+        assert!(sd_description.contains("/dev/mmcblk0"));
+        assert_eq!(tools[7]["name"], "format_sd_card_for_swap");
+        assert_eq!(
+            tools[7]["inputSchema"]["required"],
+            json!(["device", "confirm"])
+        );
+        let format_description = tools[7]["description"].as_str().unwrap();
+        assert!(format_description.contains("DESTROYS ALL DATA"));
+        assert!(format_description.contains("\"FORMAT\""));
     }
 
     #[test]
@@ -1040,6 +1167,54 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("does not accept arguments"));
+    }
+
+    #[test]
+    fn sd_format_tool_refuses_without_exact_confirm_and_unknown_arguments() {
+        // Wrong confirm token: refused before any device is touched.
+        let wrong_confirm = call_tool_for_protocol(
+            &Map::from_iter([
+                ("name".to_string(), json!("format_sd_card_for_swap")),
+                (
+                    "arguments".to_string(),
+                    json!({"device": "/dev/mmcblk1", "confirm": "yes"}),
+                ),
+            ]),
+            true,
+        );
+        assert_eq!(wrong_confirm["isError"], true);
+        assert!(wrong_confirm["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("confirmation token"));
+
+        // Unknown argument: rejected by dispatch, never reaches the action.
+        let unknown_arg = call_tool_for_protocol(
+            &Map::from_iter([
+                ("name".to_string(), json!("format_sd_card_for_swap")),
+                (
+                    "arguments".to_string(),
+                    json!({"device": "/dev/mmcblk1", "confirm": "FORMAT", "force": true}),
+                ),
+            ]),
+            true,
+        );
+        assert_eq!(unknown_arg["isError"], true);
+        assert!(unknown_arg["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Unsupported format_sd_card_for_swap argument"));
+
+        // The list tool takes no arguments and never formats.
+        let list = call_tool_for_protocol(
+            &Map::from_iter([
+                ("name".to_string(), json!("list_sd_devices")),
+                ("arguments".to_string(), json!({})),
+            ]),
+            true,
+        );
+        assert_eq!(list["isError"], false);
+        assert_eq!(list["structuredContent"]["object"], "sd_devices");
     }
 
     #[test]

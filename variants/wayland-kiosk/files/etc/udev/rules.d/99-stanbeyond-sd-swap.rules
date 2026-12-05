@@ -1,0 +1,4 @@
+# When a removable MMC disk (microSD card) appears, re-run tiered swap
+# detection so a dedicated swap card inserted after boot is picked up.
+# The service only activates devices that already carry a swap signature.
+ACTION=="add", SUBSYSTEM=="block", KERNEL=="mmcblk*", ENV{DEVTYPE}=="disk", ATTR{removable}=="1", TAG+="systemd", ENV{SYSTEMD_WANTS}="stanbeyond-sd-swap.service"
