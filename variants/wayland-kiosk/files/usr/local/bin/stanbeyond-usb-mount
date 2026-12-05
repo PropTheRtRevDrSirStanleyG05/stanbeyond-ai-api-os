@@ -1,0 +1,38 @@
+#!/bin/sh
+# Mount one USB block partition read-only for mmap GGUF use.
+# $1 = kernel device name (e.g. sda1). Best-effort only: always exits 0.
+# Never mounts a second device over an occupied mountpoint, never mounts
+# swap or signature-less devices, and never writes anything to the USB
+# device (read-only, noatime). No swap or page pool is ever put on USB.
+set -u
+
+log() {
+    echo "stanbeyond-usb-mount: $*"
+}
+
+dev="/dev/${1:-}"
+mountpoint="/mnt/usb_models"
+
+[ -b "$dev" ] || { log "$dev is not a block device; skipping"; exit 0; }
+
+if findmnt -n "$mountpoint" >/dev/null 2>&1; then
+    log "$mountpoint already in use; skipping $dev"
+    exit 0
+fi
+
+fstype="$(blkid -o value -s TYPE -- "$dev" 2>/dev/null || true)"
+case "$fstype" in
+    ""|swap)
+        log "$dev has no usable filesystem (type: '${fstype:-none}'); skipping"
+        exit 0
+        ;;
+esac
+
+mkdir -p "$mountpoint"
+if mount -o ro,noatime -t "$fstype" -- "$dev" "$mountpoint" 2>/dev/null; then
+    log "mounted $dev ($fstype) read-only at $mountpoint"
+else
+    log "could not mount $dev ($fstype) at $mountpoint"
+fi
+
+exit 0

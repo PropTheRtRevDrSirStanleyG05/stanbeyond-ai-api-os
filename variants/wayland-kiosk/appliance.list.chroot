@@ -3,9 +3,22 @@ live-config
 live-config-systemd
 linux-image-amd64
 systemd-sysv
+# N4000 swap: ZRAM via zram-tools (zstd, 2GB, priority 100). The
+# tiered-swap helper only activates disk swap that already exists; it
+# never formats anything. See variants/wayland-kiosk/README.md.
+zram-tools
 # Single-app Wayland kiosk session; intentionally no Xorg/LightDM/Openbox desktop.
 cage
 greetd
+# Seat fallback and session plumbing for the kiosk chain. greetd/Cage use
+# logind first (via libseat); seatd is the fallback seat daemon if no
+# logind session is registered, and libpam-systemd is what creates the
+# logind session and XDG_RUNTIME_DIR for the greetd session in the first
+# place. libwayland-egl1 is what the GUI's EGL/Wayland path needs; do not
+# rely on it arriving only as a transitive dependency.
+seatd
+libpam-systemd
+libwayland-egl1
 # Keep X11 client support available in the unchanged Rust GUI binary.
 libxkbcommon-x11-0
 libgl1
@@ -18,3 +31,15 @@ firmware-intel-graphics
 libstdc++6
 libgomp1
 curl
+# USB clustering: adb is what discovers, pushes to, and forwards
+# the ephemeral Android/ChromeOS worker. Without it the GUI still
+# boots and reports Standalone; with it, discovery and push work.
+# No daemon is enabled by the package; the GUI starts `adb` on
+# demand and the adb server exits when idle.
+android-sdk-platform-tools
+# sudo for exactly one thing: the SD-format helper. The kiosk user gets
+# NOPASSWD for /usr/local/bin/stanbeyond-sd-format only (see
+# files/etc/sudoers.d/stanbeyond-sd-format); the helper re-validates the
+# eligibility gate itself, so sudo is not the security boundary. No
+# interactive sudo use is intended.
+sudo

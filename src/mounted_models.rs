@@ -91,6 +91,7 @@ fn discover_volumes(
             &nested_mount_points,
             &root_directory,
             root_device,
+            volume.storage_tier,
             &mut result,
         );
     }
@@ -238,6 +239,7 @@ fn scan_root(
     nested_mount_points: &HashSet<PathBuf>,
     root: &File,
     root_device: u64,
+    storage_tier: model_library::StorageTier,
     result: &mut MountedModelDiscovery,
 ) {
     let mut pending = vec![(PathBuf::new(), 0_usize)];
@@ -331,6 +333,7 @@ fn scan_root(
                 file_name: name.to_string_lossy().into_owned(),
                 path,
                 size_bytes: status.st_size.max(0) as u64,
+                storage_tier,
             });
         }
     }
@@ -390,6 +393,7 @@ mod tests {
             &nested_mount_points,
             &root,
             device,
+            model_library::StorageTier::Unknown,
             &mut result,
         );
         result

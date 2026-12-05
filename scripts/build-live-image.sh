@@ -29,8 +29,22 @@ install -m 0755 target/release/stanbeyond-ai-appliance "$app"
 install -m 0644 docs/MODEL_PROFILES.md "$profile_doc"
 cleanup() {
     rm -f "$app"
+    # The worker is staged into the chroot tree for the build only;
+    # it is rebuilt/staged fresh by scripts/stage-ai-worker.sh and
+    # must not linger in the checkout (local/ stays gitignored).
+    rm -f "$repo_root/config/includes.chroot/usr/share/stanbeyond/ai_worker"
 }
 trap cleanup EXIT
+# Android worker binary for USB clustering. scripts/stage-ai-worker.sh
+# builds it on demand when local/ai_worker is missing and FAILS the
+# image build rather than shipping without it (unless the operator
+# explicitly opts out with STANBEYOND_SKIP_AI_WORKER=1). When this
+# script runs inside the isolated N4000 build directory, the worker
+# crate is not copied there, so an unstaged worker fails here with
+# instructions to stage it in the main checkout first.
+# (The cleanup trap above is armed before this call so a staging
+# failure still removes the app binary from the checkout tree.)
+"$repo_root/scripts/stage-ai-worker.sh" "$repo_root" "$repo_root/config/includes.chroot"
 
 scripts/build-cpu-runtime.sh
 sudo lb config

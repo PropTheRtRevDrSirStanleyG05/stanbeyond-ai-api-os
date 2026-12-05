@@ -1,0 +1,9 @@
+[Unit]
+Description=Re-run tiered swap detection when a microSD card appears
+After=local-fs.target
+
+[Service]
+Type=oneshot
+# No RemainAfterExit: each card-insert event must run the helper again.
+# The helper is idempotent and always exits 0.
+ExecStart=/usr/local/bin/stanbeyond-tiered-swap

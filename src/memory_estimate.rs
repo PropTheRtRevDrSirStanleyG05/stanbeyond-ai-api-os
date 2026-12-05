@@ -73,6 +73,7 @@ mod tests {
             attention_head_count_kv: Some(8),
             declared_file_type: None,
             quantization_version: None,
+            alignment: None,
         }
     }
 

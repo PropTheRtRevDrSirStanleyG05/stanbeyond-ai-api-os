@@ -1,0 +1,14 @@
+[Unit]
+Description=HP Stream N4000 hardware tuning (performance governor, 650MHz iGPU lock)
+After=local-fs.target
+Before=graphical.target
+
+[Service]
+Type=oneshot
+# Best-effort tuning: the helper logs failures and always exits 0, so a
+# missing sysfs path on other hardware can never fail the boot.
+ExecStart=/usr/local/bin/stanbeyond-n4000-tune
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

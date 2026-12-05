@@ -1,7 +1,62 @@
 #!/bin/sh
+# Wayland kiosk launcher: Cage + the unchanged AI Appliance GUI.
+#
+# Everything Cage and the GUI print goes both to greetd's journal and to
+# "$HOME/stanbeyond-kiosk.log", so a failed boot is diagnosable from the
+# laptop itself (switch to another VT, log in, read that file) instead of
+# leaving only a frozen boot log. See docs/WAYLAND_BOOT_DIAGNOSTICS.md.
 set -eu
+
+LOG="${HOME:-/tmp}/stanbeyond-kiosk.log"
+
+log() {
+    printf '%s stanbeyond-wayland-kiosk: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" | tee -a "$LOG" >&2
+}
 
 export XDG_SESSION_TYPE=wayland
 export XDG_CURRENT_DESKTOP=cage
 
-exec /usr/bin/cage -s -- /usr/local/bin/stanbeyond-ai-appliance
+# Cage (wlroots) needs a runtime directory for its Wayland socket. PAM
+# normally creates it via pam_systemd when greetd registers the logind
+# session, but if that registration failed the variable is unset or the
+# directory does not exist and Cage dies with "Unable to open Wayland
+# socket". Guarantee it here instead of failing silently.
+if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
+    XDG_RUNTIME_DIR="/run/user/$(id -u)"
+    export XDG_RUNTIME_DIR
+    log "XDG_RUNTIME_DIR was unset; using $XDG_RUNTIME_DIR"
+fi
+if ! mkdir -p "$XDG_RUNTIME_DIR" 2>/dev/null; then
+    log "WARNING: could not create XDG_RUNTIME_DIR $XDG_RUNTIME_DIR"
+else
+    chmod 0700 "$XDG_RUNTIME_DIR" 2>/dev/null || true
+fi
+
+log "starting as user $(id -un) (uid $(id -u)), groups: $(id -Gn)"
+log "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR"
+if command -v loginctl >/dev/null 2>&1; then
+    log "logind sessions: $(loginctl --no-legend list-sessions 2>/dev/null | tr '\n' ';' || true)"
+fi
+if [ -d /dev/dri ]; then
+    log "DRM devices: $(ls -l /dev/dri 2>/dev/null | tr '\n' ';' || true)"
+else
+    log "ERROR: /dev/dri does not exist; the i915 DRM device is not present"
+fi
+
+if [ ! -e /dev/dri/card0 ]; then
+    log "ERROR: /dev/dri/card0 is missing; Cage cannot open a display. Check 'ls -l /dev/dri' and 'dmesg | grep -i i915'. Falling back to the text greeter."
+    sleep 5
+    exit 1
+fi
+if [ ! -x /usr/local/bin/stanbeyond-ai-appliance ]; then
+    log "ERROR: /usr/local/bin/stanbeyond-ai-appliance is missing or not executable. Falling back to the text greeter."
+    sleep 5
+    exit 1
+fi
+
+log "launching Cage with the AI Appliance GUI"
+# Pipe through tee so output lands in both the journal and the log file.
+# The braces run in a subshell; exec replaces it with Cage.
+{
+    exec /usr/bin/cage -s -- /usr/local/bin/stanbeyond-ai-appliance
+} 2>&1 | tee -a "$LOG"

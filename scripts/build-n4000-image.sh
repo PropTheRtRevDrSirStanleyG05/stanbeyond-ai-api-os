@@ -74,7 +74,7 @@ path = Path(sys.argv[1])
 text = path.read_text()
 old = "scripts/build-cpu-runtime.sh\n"
 new = '''# N4000 derivative: reuse the already-verified pinned runtime in includes.chroot.
-for runtime_binary in "$runtime" "$repo_root/config/includes.chroot/usr/local/bin/llama-cli-sse42"; do
+for runtime_binary in "$runtime" "$repo_root/config/includes.chroot/usr/local/bin/llama-cli-sse42" "$repo_root/config/includes.chroot/usr/local/bin/llama-cli-goldmont" "$repo_root/config/includes.chroot/usr/local/bin/llama-cli-vulkan"; do
     if [[ ! -x "$runtime_binary" ]]; then
         echo "Missing verified CPU runtime binary: $runtime_binary" >&2
         exit 1
@@ -98,6 +98,13 @@ text = path.read_text()
 replacements = {
     '--iso-application "StanBeyond AI Appliance"': '--iso-application "StanBeyond AI Appliance N4000 Focused"',
     '--iso-volume "STANBEYOND_AI"': '--iso-volume "STANBEYOND_N4000"',
+    # N4000 tuning flags on the kernel command line (Chat 1 plan):
+    # transparent hugepages always, Intel GuC submission on the UHD 600,
+    # CPU mitigations off. The standard image's flags are untouched; only
+    # this derivative's staging auto/config is patched.
+    # i915.enable_rc6=0 is deliberately NOT here: the chats do not call
+    # for it as a default and it raises idle power draw.
+    '--bootappend-live "boot=live components live-config.username=appliance live-config.user-fullname=Appliance live-config.nocomponents=sudo union=overlay"': '--bootappend-live "boot=live components live-config.username=appliance live-config.user-fullname=Appliance live-config.nocomponents=sudo union=overlay transparent_hugepage=always i915.enable_guc=2 mitigations=off"',
 }
 for old, new in replacements.items():
     if text.count(old) != 1:
@@ -108,6 +115,45 @@ PY
 
 install -m 0755 "$repo_root/scripts/n4000-trim-firmware.hook.chroot" \
     "$build_dir/config/hooks/live/0800-trim-n4000-firmware.hook.chroot"
+
+# N4000 tuning: install the same files the Wayland kiosk image carries
+# into the staging includes.chroot, so the standard image stays
+# unchanged. The boot chain (greetd/lightdm) is not touched here.
+for tuned in \
+    etc/default/stanbeyond-n4000-tune \
+    etc/default/zramswap \
+    etc/sysctl.d/99-n4000.conf \
+    etc/systemd/system/n4000-tune.service \
+    etc/systemd/system/stanbeyond-tiered-swap.service \
+    etc/systemd/system/stanbeyond-sd-swap.service \
+    etc/systemd/system/stanbeyond-usb-mount@.service \
+    etc/udev/rules.d/99-stanbeyond-sd-swap.rules \
+    etc/udev/rules.d/99-stanbeyond-usb-models.rules; do
+    install -D -m 0644 \
+        "$repo_root/variants/wayland-kiosk/files/$tuned" \
+        "$build_dir/config/includes.chroot/$tuned"
+done
+for helper in stanbeyond-n4000-tune stanbeyond-tiered-swap stanbeyond-usb-mount stanbeyond-sd-format; do
+    install -D -m 0755 \
+        "$repo_root/variants/wayland-kiosk/files/usr/local/bin/$helper" \
+        "$build_dir/config/includes.chroot/usr/local/bin/$helper"
+done
+# One-click SD-format sudoers rule (same file the kiosk image carries).
+install -D -m 0440 \
+    "$repo_root/variants/wayland-kiosk/files/etc/sudoers.d/stanbeyond-sd-format" \
+    "$build_dir/config/includes.chroot/etc/sudoers.d/stanbeyond-sd-format"
+install -d "$build_dir/config/includes.chroot/etc/systemd/system/multi-user.target.wants"
+ln -s /etc/systemd/system/n4000-tune.service \
+    "$build_dir/config/includes.chroot/etc/systemd/system/multi-user.target.wants/n4000-tune.service"
+ln -s /etc/systemd/system/stanbeyond-tiered-swap.service \
+    "$build_dir/config/includes.chroot/etc/systemd/system/multi-user.target.wants/stanbeyond-tiered-swap.service"
+ln -s /usr/lib/systemd/system/zramswap.service \
+    "$build_dir/config/includes.chroot/etc/systemd/system/multi-user.target.wants/zramswap.service"
+# zram-tools only for this derivative; the standard package list is untouched.
+printf '%s\n' 'zram-tools' >> "$build_dir/config/package-lists/appliance.list.chroot"
+# sudo only for the SD-format helper (NOPASSWD for exactly that helper;
+# see variants/wayland-kiosk/files/etc/sudoers.d/stanbeyond-sd-format).
+printf '%s\n' 'sudo' >> "$build_dir/config/package-lists/appliance.list.chroot"
 
 "$build_dir/scripts/build-live-image.sh"
 source_built_iso="$build_dir/stanbeyond-appliance-amd64.hybrid.iso"

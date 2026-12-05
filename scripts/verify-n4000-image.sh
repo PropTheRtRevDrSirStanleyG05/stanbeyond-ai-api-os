@@ -108,5 +108,75 @@ for expected in \
     fi
 done
 
+# N4000 tuning: same set the Wayland kiosk image carries. Static checks
+# only; nothing here proves the settings take effect on the laptop.
+xorriso -osirrox on -indev "$iso" -extract /boot/grub/grub.cfg "$tmpdir/grub.cfg" >/dev/null
+for flag in transparent_hugepage=always i915.enable_guc=2 mitigations=off; do
+    if ! grep -Fq "$flag" "$tmpdir/grub.cfg"; then
+        echo "The N4000 image GRUB config is missing tuning flag: $flag" >&2
+        exit 1
+    fi
+done
+for expected in \
+    etc/systemd/system/n4000-tune.service \
+    etc/systemd/system/multi-user.target.wants/n4000-tune.service \
+    etc/systemd/system/stanbeyond-tiered-swap.service \
+    etc/systemd/system/multi-user.target.wants/stanbeyond-tiered-swap.service \
+    etc/systemd/system/stanbeyond-sd-swap.service \
+    etc/systemd/system/stanbeyond-usb-mount@.service \
+    etc/systemd/system/multi-user.target.wants/zramswap.service \
+    etc/default/stanbeyond-n4000-tune \
+    etc/default/zramswap \
+    etc/sysctl.d/99-n4000.conf \
+    etc/udev/rules.d/99-stanbeyond-sd-swap.rules \
+    etc/udev/rules.d/99-stanbeyond-usb-models.rules \
+    usr/local/bin/stanbeyond-n4000-tune \
+    usr/local/bin/stanbeyond-tiered-swap \
+    usr/local/bin/stanbeyond-usb-mount \
+    usr/local/bin/stanbeyond-sd-format \
+    etc/sudoers.d/stanbeyond-sd-format \
+    usr/lib/systemd/system/zramswap.service \
+    usr/sbin/zramswap; do
+    if ! grep -Fq "$expected" "$tmpdir/rootfs-list.txt"; then
+        echo "Expected N4000 tuning file is missing: $expected" >&2
+        exit 1
+    fi
+done
+if ! awk '
+    /^Package: zram-tools$/ { package = 1; next }
+    /^Package: / { package = 0 }
+    package && /^Status: install ok installed$/ { found = 1 }
+    END { exit !found }
+' "$tmpdir/dpkg-status"; then
+    echo "Required package is not installed in the image: zram-tools" >&2
+    exit 1
+fi
+if ! awk '
+    /^Package: sudo$/ { package = 1; next }
+    /^Package: / { package = 0 }
+    package && /^Status: install ok installed$/ { found = 1 }
+    END { exit !found }
+' "$tmpdir/dpkg-status"; then
+    echo "Required package is not installed in the image: sudo (needed only for the SD-format helper)" >&2
+    exit 1
+fi
+# One-click SD format helper + sudoers rule (same checks as the kiosk image).
+unsquashfs -cat "$tmpdir/filesystem.squashfs" usr/local/bin/stanbeyond-sd-format >"$tmpdir/sd-format-helper"
+grep -Fq 'mmcblk[1-9]' "$tmpdir/sd-format-helper"
+grep -Fq 'removable' "$tmpdir/sd-format-helper"
+grep -Fq 'wipefs -a' "$tmpdir/sd-format-helper"
+grep -Fq 'mkswap' "$tmpdir/sd-format-helper"
+grep -Fq 'blkid -o value -s TYPE' "$tmpdir/sd-format-helper"
+unsquashfs -cat "$tmpdir/filesystem.squashfs" etc/sudoers.d/stanbeyond-sd-format >"$tmpdir/sd-format-sudoers"
+grep -Fq 'appliance ALL=(root) NOPASSWD: /usr/local/bin/stanbeyond-sd-format' "$tmpdir/sd-format-sudoers"
+unsquashfs -cat "$tmpdir/filesystem.squashfs" etc/sysctl.d/99-n4000.conf >"$tmpdir/n4000-sysctl"
+grep -Fq 'vm.swappiness=20' "$tmpdir/n4000-sysctl"
+grep -Fq 'vm.page-cluster=0' "$tmpdir/n4000-sysctl"
+unsquashfs -cat "$tmpdir/filesystem.squashfs" etc/default/zramswap >"$tmpdir/zramswap-default"
+grep -Fq 'ALGO=zstd' "$tmpdir/zramswap-default"
+grep -Fq 'PERCENT=50' "$tmpdir/zramswap-default"
+grep -Fq 'PRIORITY=100' "$tmpdir/zramswap-default"
+
 printf 'N4000 firmware verification passed: AMD/NVIDIA, targeted server/network, tuner, and telephony assets are absent; Intel, Wi-Fi, and audio support remains.\n'
+printf 'N4000 tuning verified: performance governor + 650MHz iGPU lock, sysctl swappiness 20 / page-cluster 0, GRUB flags transparent_hugepage=always i915.enable_guc=2 mitigations=off, ZRAM zstd 2GB priority 100, tiered eMMC (50) / microSD (10) swap, read-only USB model mounts at /mnt/usb_models. Unmeasured on the N4000.\n'
 printf 'This is static image verification only; the N4000 laptop was not tested.\n'

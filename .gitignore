@@ -1,5 +1,8 @@
 /target/
 /binary/
+# Locally downloaded smoke-test model weights (never committed; re-fetch
+# from the documented upstream repo — see docs/PILLAR_SMOKE_RESULTS.md).
+/models/
 /chroot/
 /cache/
 /build/
@@ -9,6 +12,9 @@
 /*.hybrid.iso
 /config/includes.chroot/usr/local/bin/stanbeyond-ai-appliance
 /config/includes.chroot/usr/local/bin/llama-cli
+/config/includes.chroot/usr/local/bin/llama-cli-sse42
+/config/includes.chroot/usr/local/bin/llama-cli-goldmont
+/config/includes.chroot/usr/local/bin/llama-cli-vulkan
 /config/includes.chroot/usr/share/doc/stanbeyond-ai-appliance/llama.cpp/
 *.swp
 .DS_Store

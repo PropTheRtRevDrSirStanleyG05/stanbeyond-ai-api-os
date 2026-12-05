@@ -1,0 +1,10 @@
+[Unit]
+Description=Ask the STANBEYOND GUI to rescan USB cluster devices
+After=local-fs.target
+# Triggered by the USB-cluster udev rule when an ADB interface
+# appears or disappears. Oneshot, best-effort: the helper only
+# touches a flag file the GUI polls, and always exits 0.
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/stanbeyond-cluster-net rescan
