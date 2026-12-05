@@ -1,0 +1,10 @@
+[Unit]
+Description=Bring up USB network interface %I for STANBEYOND clustering
+After=local-fs.target
+# Triggered by the USB-cluster udev rule when a usb*/enx* interface
+# appears or disappears. Oneshot, best-effort: the helper brings the
+# link up and asks the GUI for a rescan, and always exits 0.
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/stanbeyond-cluster-net link %I

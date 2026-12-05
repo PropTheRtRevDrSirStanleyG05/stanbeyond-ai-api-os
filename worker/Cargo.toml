@@ -1,0 +1,9 @@
+[package]
+name = "ai_worker"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Ephemeral Android/ChromeOS cluster worker for the STANBEYOND AI appliance (ADB push, loopback protocol v1)"
+
+[dependencies]
+serde_json = "1.0"

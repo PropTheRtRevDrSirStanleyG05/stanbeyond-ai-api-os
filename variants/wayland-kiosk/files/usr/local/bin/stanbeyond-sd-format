@@ -1,0 +1,120 @@
+#!/bin/sh
+# stanbeyond-sd-format — privileged helper for one-click SD-card swap
+# formatting. Runs as root via sudo (the kiosk image grants the
+# unprivileged user `appliance` NOPASSWD for exactly this script; see
+# /etc/sudoers.d/stanbeyond-sd-format). The GUI/API/MCP layers call it
+# only after their own eligibility gate and a two-step user confirmation;
+# this script re-validates the gate itself before touching anything, so
+# it — not sudoers, not the caller — is the security boundary for the
+# destructive steps.
+#
+# Steps: validate device -> swapoff ONLY that device if it is active swap
+# -> wipefs -a -> mkswap (whole device, raw-block swap, no filesystem)
+# -> verify blkid TYPE=swap -> restart the tiered-swap service so the
+# card is picked up at priority 10.
+#
+# NEVER formats on insert or on boot: this helper runs only when the user
+# (or a loopback API/MCP caller with the exact confirm token) asks for
+# exactly one device. Any validation failure exits non-zero before any
+# destructive command runs. Every step is logged to stdout.
+set -u
+
+log() {
+    echo "stanbeyond-sd-format: $*"
+}
+
+die() {
+    log "REFUSING: $*"
+    exit 1
+}
+
+[ "$#" -eq 1 ] || die "exactly one device argument is required (got $#)"
+dev="$1"
+
+# Whole-disk MMC device, disk number 1 or higher. This pattern rejects
+# mmcblk0 (internal eMMC), partitions (mmcblk1p1), and every non-MMC
+# name (sda, nvme0n1, loop0, ...) — the shell pattern must match the
+# whole argument, so a 'p' suffix or a leading 0 cannot slip through.
+case "$dev" in
+    /dev/mmcblk[1-9]|/dev/mmcblk[1-9][0-9]*) ;;
+    *) die "$dev is not a whole-disk /dev/mmcblkN device with N >= 1" ;;
+esac
+name="${dev#/dev/}"
+
+# Must be a real block device.
+[ -b "$dev" ] || die "$dev is not a block device"
+
+# sysfs removable flag must read 1. Unreadable counts as a refusal.
+removable="$(cat "/sys/block/$name/removable" 2>/dev/null || true)"
+[ "$removable" = "1" ] || die "$dev is not marked removable (sysfs removable='$removable')"
+
+# Size sanity for an SD card: 4 GiB–1 TiB. /sys/block/<name>/size is in
+# 512-byte sectors. Unknown or absurd sizes are refused.
+sectors="$(cat "/sys/block/$name/size" 2>/dev/null || true)"
+case "$sectors" in
+    ''|*[!0-9]*) die "could not read a numeric size for $dev" ;;
+esac
+size_bytes=$((sectors * 512))
+min_bytes=$((4 * 1024 * 1024 * 1024))
+max_bytes=$((1024 * 1024 * 1024 * 1024))
+if [ "$size_bytes" -lt "$min_bytes" ] || [ "$size_bytes" -gt "$max_bytes" ]; then
+    die "$dev size $size_bytes bytes is outside the sane SD-card range (4 GiB-1 TiB)"
+fi
+
+# Must not be mounted, and must carry no partitions. A partitioned card
+# is refused: the user must pick an unpartitioned card (or clear it with
+# a partitioning tool first — deliberately not done here).
+if grep -qs "^$dev[[:space:]]" /proc/mounts 2>/dev/null; then
+    die "$dev is mounted"
+fi
+for part in "/sys/block/$name/${name}p"*; do
+    [ -e "$part" ] && die "$dev carries partitions; refusing a partitioned card"
+done
+# Also refuse if any partition of this disk is mounted.
+if grep -qs "^${dev}p[0-9]" /proc/mounts 2>/dev/null; then
+    die "a partition of $dev is mounted"
+fi
+
+# If this exact device is active swap, deactivate ONLY it. Nothing else
+# is swapped off.
+if grep -qs "^$dev[[:space:]]" /proc/swaps 2>/dev/null; then
+    log "$dev is active swap; running swapoff on ONLY $dev"
+    swapoff -- "$dev" || die "swapoff failed on $dev"
+    if grep -qs "^$dev[[:space:]]" /proc/swaps 2>/dev/null; then
+        die "$dev is still active swap after swapoff"
+    fi
+fi
+
+# Destructive steps begin here. Everything above has already passed.
+log "wiping signatures on $dev (ALL data on this card will be destroyed)"
+wipefs -a -- "$dev" || die "wipefs failed on $dev"
+log "creating raw-block swap on $dev (no filesystem)"
+mkswap -- "$dev" || die "mkswap failed on $dev"
+
+# Verify before claiming anything: blkid must report TYPE=swap.
+sig_type="$(blkid -o value -s TYPE -- "$dev" 2>/dev/null || true)"
+[ "$sig_type" = "swap" ] || die "verification failed: blkid reports TYPE='$sig_type', not 'swap', on $dev"
+log "verified: blkid reports TYPE=swap on $dev"
+
+# Ask the tiered-swap service to pick the card up at priority 10. This
+# is best-effort: a failed restart is logged, not fatal, because the
+# verified swap signature means the next service run (or card reinsert)
+# will pick it up.
+if command -v systemctl >/dev/null 2>&1; then
+    if systemctl restart stanbeyond-tiered-swap.service 2>/dev/null; then
+        log "tiered-swap service restarted; $dev should be active at priority 10"
+    else
+        log "WARNING: could not restart stanbeyond-tiered-swap.service; the card is still a verified swap device and will be picked up on the next run"
+    fi
+else
+    log "WARNING: systemctl not found; run stanbeyond-tiered-swap by hand to activate $dev"
+fi
+
+if grep -qs "^$dev[[:space:]]" /proc/swaps 2>/dev/null; then
+    log "$dev is active as swap"
+else
+    log "$dev carries a verified swap signature but is not active swap yet"
+fi
+
+log "done: $dev is formatted as raw-block swap"
+exit 0

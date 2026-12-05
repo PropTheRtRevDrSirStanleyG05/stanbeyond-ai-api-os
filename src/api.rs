@@ -1,3 +1,4 @@
+use crate::context::ContextBackend;
 use crate::gguf;
 use crate::hardware::{self, HardwareSnapshot};
 use crate::inference::{self, GenerationEvent, GenerationRequest, GenerationResult};
@@ -5,6 +6,7 @@ use crate::memory_estimate;
 use crate::model_library;
 use crate::model_profiles;
 use crate::mounted_models;
+use crate::sd_format;
 use serde_json::{json, Value};
 use std::error::Error;
 use std::io::{self, Read};
@@ -72,6 +74,54 @@ struct CompletionInput {
     temperature: Option<f32>,
     top_p: Option<f32>,
     top_k: Option<u32>,
+    /// GPU layers requested (`--ngl`, 0..=99). 0 = CPU only.
+    gpu_layers: Option<u32>,
+    /// Physical micro-batch (`--ub`), 64 or 128.
+    micro_batch: Option<u32>,
+    /// Flash attention requested (`-fa on` / `-fa off`).
+    flash_attention: Option<bool>,
+    /// KV cache types (`--cache-type-k` / `--cache-type-v`).
+    cache_type_k: Option<String>,
+    cache_type_v: Option<String>,
+    /// When true, use the safe q4_0 / q4_0 KV pair.
+    safe_cache_types: Option<bool>,
+    /// Prompt-cache reuse chunk size. llama-server-only; held, never
+    /// passed to llama-cli.
+    cache_reuse: Option<u32>,
+    /// Context-state directory (must be under the user's home folder).
+    slot_save_path: Option<PathBuf>,
+    // --- Experimental pillars (all opt-in, off by default) ---
+    /// Speculative decoding mode: "none" (default), "ngram-simple",
+    /// "draft-simple", "draft-mtp", or "draft-eagle3".
+    speculative: inference::SpeculativeMode,
+    /// Draft model GGUF for draft-based speculative modes.
+    draft_model: Option<PathBuf>,
+    /// Tokens drafted per step (1..=16, default 3).
+    draft_n_max: Option<u32>,
+    /// BNF grammar file for constrained decoding.
+    grammar_file: Option<PathBuf>,
+    /// Direct I/O layer streaming (`--load-mode dio`).
+    direct_io: Option<bool>,
+    /// Activation-steering vector file (GGUF).
+    control_vector: Option<PathBuf>,
+    /// Optional scale for the control vector (0..=10).
+    control_vector_scale: Option<f32>,
+    /// Static tensor placement (`<pattern>=<buffer type>,...`).
+    override_tensor: Option<String>,
+    /// Keep all MoE expert weights on the CPU.
+    cpu_moe: Option<bool>,
+    /// Keep the MoE weights of the first N layers on the CPU.
+    n_cpu_moe: Option<u32>,
+    /// GPU cache size in MiB for CPU-kept MoE experts.
+    moe_cache_mib: Option<u32>,
+    /// Share of MoE cache misses the CPU computes (0..=1).
+    moe_cache_cpu_share: Option<f32>,
+    /// LoRA adapter file (GGUF, same-base only).
+    lora: Option<PathBuf>,
+    /// Optional scale for the LoRA adapter (0..=10).
+    lora_scale: Option<f32>,
+    /// Explicitly paired wired RPC workers (`host:port,...`).
+    rpc_servers: Option<String>,
 }
 
 struct ActiveRequest(Arc<AtomicUsize>);
@@ -90,7 +140,7 @@ pub fn serve(port: u16) -> Result<(), Box<dyn Error + Send + Sync>> {
         "STANBEYOND local API listening at http://127.0.0.1:{port} (loopback only; no authentication)"
     );
     eprintln!(
-        "Endpoints: GET /health, GET /v1/models, GET /v1/mounted-models, GET /v1/profiles, GET /v1/capabilities, POST /v1/inspect, POST /v1/completions, POST /v1/chat/completions"
+        "Endpoints: GET /health, GET /v1/models, GET /v1/mounted-models, GET /v1/profiles, GET /v1/capabilities, GET /v1/cluster, GET /v1/sd-devices, POST /v1/inspect, POST /v1/completions, POST /v1/chat/completions, POST /v1/sd-format"
     );
 
     let active_requests = Arc::new(AtomicUsize::new(0));
@@ -170,6 +220,16 @@ fn handle_request(request: Request, generation_busy: Arc<AtomicBool>) {
             let response = host_capabilities_response(&hardware::detect());
             let _ = request.respond(json_response(200, response));
         }
+        (Method::Get, "/v1/cluster") => {
+            let response = crate::cluster::observe().to_json();
+            let _ = request.respond(json_response(200, response));
+        }
+        (Method::Get, "/v1/sd-devices") => {
+            let _ = request.respond(json_response(200, sd_devices_response()));
+        }
+        (Method::Post, "/v1/sd-format") => {
+            handle_sd_format_request(request);
+        }
         (Method::Post, "/v1/inspect") => {
             handle_inspection_request(request);
         }
@@ -180,15 +240,20 @@ fn handle_request(request: Request, generation_busy: Arc<AtomicBool>) {
             handle_completion_request(request, generation_busy, parse_chat_completion_input);
         }
         (_, "/v1/capabilities")
+        | (_, "/v1/cluster")
         | (_, "/v1/mounted-models")
         | (_, "/v1/profiles")
+        | (_, "/v1/sd-devices")
         | (_, "/v1/inspect")
         | (_, "/v1/completions")
-        | (_, "/v1/chat/completions") => {
+        | (_, "/v1/chat/completions")
+        | (_, "/v1/sd-format") => {
             let endpoint = path.as_str();
             let required_method = if endpoint == "/v1/capabilities"
+                || endpoint == "/v1/cluster"
                 || endpoint == "/v1/mounted-models"
                 || endpoint == "/v1/profiles"
+                || endpoint == "/v1/sd-devices"
             {
                 "GET"
             } else {
@@ -362,6 +427,35 @@ fn inspection_memory_estimate(metadata: &gguf::GgufMetadata) -> Value {
     })
 }
 
+/// Render the import-time topology report (P07) as JSON. The MoE
+/// expert count is an estimate from tensor names/dimensions, not a
+/// runtime guarantee; the Direct I/O probe reports only whether one
+/// aligned read succeeded for this file.
+fn topology_response(topology: &gguf::ModelTopology) -> Value {
+    json!({
+        "block_count": topology.metadata.block_count,
+        "embedding_length": topology.metadata.embedding_length,
+        "attention_head_count": topology.metadata.attention_head_count,
+        "attention_head_count_kv": topology.metadata.attention_head_count_kv,
+        "context_length": topology.metadata.context_length,
+        "tensor_count": topology.header.tensor_count,
+        "tensor_type_counts": topology.tensor_type_counts.iter().map(|(type_id, count)| json!({
+            "type_id": type_id,
+            "tensor_count": count
+        })).collect::<Vec<_>>(),
+        "data_start_offset": topology.data_start_offset,
+        "data_start_aligned_4096": topology.data_start_aligned_4096,
+        "direct_io_probe": {
+            "available": topology.direct_io_probe.available,
+            "detail": topology.direct_io_probe.detail
+        },
+        "is_moe": topology.is_moe,
+        "expert_count_estimate": topology.expert_count,
+        "expert_tensor_count": topology.expert_tensor_count,
+        "scope": "Bounded GGUF header, selected metadata, and tensor descriptors only; tensor weights were not read. The expert count is estimated from *_exps* tensor names and their third dimension. The Direct I/O probe is one 4 KiB aligned read at offset zero; it does not establish load behaviour."
+    })
+}
+
 /// Return bounded GGUF inspection data without returning the supplied filesystem path.
 pub(crate) fn inspect_model_path(model: &str) -> Result<Value, String> {
     let path = Path::new(model);
@@ -390,6 +484,12 @@ pub(crate) fn inspect_model_path(model: &str) -> Result<Value, String> {
         .into_iter()
         .map(|(type_id, tensor_count)| json!({"type_id": type_id, "tensor_count": tensor_count}))
         .collect();
+    // Best-effort topology report: if the descriptor scan fails, the
+    // inspection still returns the header/metadata above.
+    let topology = gguf::profile_topology(path)
+        .ok()
+        .map(|topology| topology_response(&topology))
+        .unwrap_or(Value::Null);
     Ok(json!({
         "file_size_bytes": file_size_bytes,
         "header": {
@@ -410,6 +510,7 @@ pub(crate) fn inspect_model_path(model: &str) -> Result<Value, String> {
         },
         "memory_estimate": inspection_memory_estimate(&metadata),
         "tensor_type_counts": tensor_type_counts,
+        "topology": topology,
         "scope": "Bounded GGUF header, selected metadata, and tensor descriptors only; tensor weights were not read. File size is an on-disk observation, separate from nominal K/V payload estimates. K/V estimates use file-declared context and shape, exclude scales, padding/alignment, runtime/workspace, and model weights, and do not measure resident memory. Resident memory is unknown and no fit verdict is computed. File-declared metadata does not prove runtime compatibility, output quality, or speed."
     }))
 }
@@ -483,6 +584,29 @@ fn parse_text_completion_input(
         temperature: optional_f32(object, "temperature")?,
         top_p: optional_f32(object, "top_p")?,
         top_k: optional_u32(object, "top_k")?,
+        gpu_layers: optional_u32(object, "gpu_layers")?,
+        micro_batch: optional_u32(object, "micro_batch")?,
+        flash_attention: optional_bool(object, "flash_attention")?,
+        cache_type_k: optional_string(object, "cache_type_k")?,
+        cache_type_v: optional_string(object, "cache_type_v")?,
+        safe_cache_types: optional_bool(object, "safe_cache_types")?,
+        cache_reuse: optional_u32(object, "cache_reuse")?,
+        slot_save_path: optional_path(object, "slot_save_path")?,
+        speculative: parse_speculative_mode(object)?,
+        draft_model: optional_path(object, "draft_model")?,
+        draft_n_max: optional_u32(object, "draft_n_max")?,
+        grammar_file: optional_path(object, "grammar_file")?,
+        direct_io: optional_bool(object, "direct_io")?,
+        control_vector: optional_path(object, "control_vector")?,
+        control_vector_scale: optional_f32(object, "control_vector_scale")?,
+        override_tensor: optional_string(object, "override_tensor")?,
+        cpu_moe: optional_bool(object, "cpu_moe")?,
+        n_cpu_moe: optional_u32(object, "n_cpu_moe")?,
+        moe_cache_mib: optional_u32(object, "moe_cache_mib")?,
+        moe_cache_cpu_share: optional_f32(object, "moe_cache_cpu_share")?,
+        lora: optional_path(object, "lora")?,
+        lora_scale: optional_f32(object, "lora_scale")?,
+        rpc_servers: optional_string(object, "rpc_servers")?,
     })
 }
 
@@ -624,6 +748,29 @@ fn parse_chat_completion_input(value: &Value) -> Result<CompletionInput, ApiErro
         temperature: optional_f32(object, "temperature")?,
         top_p: optional_f32(object, "top_p")?,
         top_k: optional_u32(object, "top_k")?,
+        gpu_layers: optional_u32(object, "gpu_layers")?,
+        micro_batch: optional_u32(object, "micro_batch")?,
+        flash_attention: optional_bool(object, "flash_attention")?,
+        cache_type_k: optional_string(object, "cache_type_k")?,
+        cache_type_v: optional_string(object, "cache_type_v")?,
+        safe_cache_types: optional_bool(object, "safe_cache_types")?,
+        cache_reuse: optional_u32(object, "cache_reuse")?,
+        slot_save_path: optional_path(object, "slot_save_path")?,
+        speculative: parse_speculative_mode(object)?,
+        draft_model: optional_path(object, "draft_model")?,
+        draft_n_max: optional_u32(object, "draft_n_max")?,
+        grammar_file: optional_path(object, "grammar_file")?,
+        direct_io: optional_bool(object, "direct_io")?,
+        control_vector: optional_path(object, "control_vector")?,
+        control_vector_scale: optional_f32(object, "control_vector_scale")?,
+        override_tensor: optional_string(object, "override_tensor")?,
+        cpu_moe: optional_bool(object, "cpu_moe")?,
+        n_cpu_moe: optional_u32(object, "n_cpu_moe")?,
+        moe_cache_mib: optional_u32(object, "moe_cache_mib")?,
+        moe_cache_cpu_share: optional_f32(object, "moe_cache_cpu_share")?,
+        lora: optional_path(object, "lora")?,
+        lora_scale: optional_f32(object, "lora_scale")?,
+        rpc_servers: optional_string(object, "rpc_servers")?,
     })
 }
 
@@ -712,6 +859,31 @@ fn probe_status_response(status: &hardware::ProbeStatus) -> Value {
     })
 }
 
+/// Read-only USB-cluster observations for `GET /v1/capabilities`:
+/// USB network interfaces seen in sysfs and whether `adb` is
+/// installed. No subprocess is started here (no `adb devices` run),
+/// so the capabilities endpoint stays cheap; the live device list
+/// and worker state live on `GET /v1/cluster`.
+fn cluster_capabilities_block() -> Value {
+    let interfaces =
+        crate::cluster::scan_usb_net_interfaces(std::path::Path::new("/sys/class/net"));
+    json!({
+        "scope": "USB clustering observation only. A listed interface or an installed adb does not mean a cluster node is running; live node state is on GET /v1/cluster. Cluster mode means at least one worker node is answering; it does not by itself mean inference is offloaded — offload is opt-in and needs a live RPC peer (see the offload block on GET /v1/cluster).",
+        "usb_net_interfaces": interfaces.iter().map(|interface| json!({
+            "name": interface.name,
+            "operstate": interface.operstate,
+            "carrier": interface.carrier,
+            "up": interface.is_up()
+        })).collect::<Vec<_>>(),
+        "adb_installed": crate::cluster::is_adb_installed(),
+        "worker_binary_installed": crate::cluster::find_worker_binary().is_some(),
+        "worker_device_path": crate::cluster::WORKER_DEVICE_PATH,
+        "worker_port": crate::cluster::WORKER_PORT,
+        "worker_protocol_version": crate::cluster::WORKER_PROTOCOL_VERSION,
+        "live_endpoint": "GET /v1/cluster"
+    })
+}
+
 /// Serialize the GUI's existing host snapshot without turning observations into a verdict.
 pub(crate) fn host_capabilities_response(snapshot: &HardwareSnapshot) -> Value {
     json!({
@@ -773,7 +945,81 @@ pub(crate) fn host_capabilities_response(snapshot: &HardwareSnapshot) -> Value {
             })).collect::<Vec<_>>(),
             "io_uring_probe": probe_status_response(&snapshot.io_uring_probe)
         },
-        "probe_notes": snapshot.probe_notes
+        "probe_notes": snapshot.probe_notes,
+        "cluster": cluster_capabilities_block(),
+        "context_backends": {
+            "scope": "How the app chooses the unified context backend for a generation run, from the model architecture. This is config and file-path plumbing only, not a performance or compatibility result, and the runtime may ignore the requests.",
+            "kv4": {
+                "kind": "kv4",
+                "label": "Context: Q4 KV cache (streamed to disk file)",
+                "for_architectures": "Transformers, and any architecture not recognised as recurrent.",
+                "description": "Q4 KV cache streamed to a pre-allocated, 4 KiB-aligned disk file under the slot-save directory (default: the app data directory's context-state folder). Default cache types are K=iq4_nl, V=q4_0; the safe fallback is q4_0/q4_0. The actual KV streaming is done by llama.cpp; cache_reuse and slot_save_path are llama-server-only flags and are never passed to the llama-cli subprocess."
+            },
+            "clm": {
+                "kind": "clm",
+                "label": "Context: fixed-size recurrent state (.clm)",
+                "for_architectures": "RWKV, Mamba, Chimera-type and LFM2 (hybrid-recurrent) models.",
+                "description": "Fixed-size recurrent state file (recurrent-state.clm) under the slot-save directory. No KV cache is used. The state file is config/plumbing only; the recurrent runtime owns the state format."
+            },
+            "defaults": {
+                "gpu_layers": 0,
+                "micro_batch": 64,
+                "flash_attention": true,
+                "cache_type_k": "iq4_nl",
+                "cache_type_v": "q4_0",
+                "cache_reuse": 256
+            }
+        },
+        "experimental_pillars": {
+            "scope": "Opt-in experimental generation options from the Chat-2 pillars audit (docs/EXPERIMENTAL_PILLARS.md). Every option is off by default, individually toggleable, and a request to the pinned llama.cpp v1.1.0 CLI, not a guarantee; if the backend rejects a pillar flag outright, the run is retried once without any pillar option. Nothing here is a measured speed, memory, or quality result.",
+            "speculative": {
+                "field": "speculative",
+                "values": ["none", "ngram-simple", "draft-simple", "draft-mtp", "draft-eagle3"],
+                "default": "none",
+                "draft_model_field": "draft_model",
+                "draft_n_max_field": "draft_n_max",
+                "draft_n_max_default": 3,
+                "note": "Draft modes need a smaller same-vocabulary GGUF as the draft model; draft-mtp and draft-eagle3 need a matching MTP/EAGLE3 draft-head file."
+            },
+            "grammar_file": {
+                "field": "grammar_file",
+                "default": null,
+                "note": "BNF grammar file for constrained decoding (--grammar-file); at most 64 KiB."
+            },
+            "direct_io": {
+                "field": "direct_io",
+                "default": false,
+                "note": "Requests --load-mode dio; only sent when the read-only O_DIRECT probe succeeds for the model file, otherwise skipped with a log line."
+            },
+            "control_vector": {
+                "fields": ["control_vector", "control_vector_scale"],
+                "default": null,
+                "note": "Activation-steering vector file (GGUF); a scale sends --control-vector-scaled FILE:SCALE."
+            },
+            "override_tensor": {
+                "field": "override_tensor",
+                "default": null,
+                "note": "Static tensor placement (--override-tensor <pattern>=<buffer type>,...); the buffer type must be a name the backend enumerates, for example CPU."
+            },
+            "moe_placement": {
+                "fields": ["cpu_moe", "n_cpu_moe", "moe_cache_mib", "moe_cache_cpu_share"],
+                "default": "all off",
+                "note": "MoE expert placement flags (--cpu-moe, --n-cpu-moe, --moe-cache-mib, --moe-cache-cpu-share). Adaptive top-k throttling has no sampler flag and is not implemented."
+            },
+            "lora": {
+                "fields": ["lora", "lora_scale"],
+                "default": null,
+                "note": "LoRA adapter file (GGUF, same-base only); a scale sends --lora-scaled FILE:SCALE. A full weight merge is offline tooling, not a runtime flag."
+            },
+            "rpc_servers": {
+                "field": "rpc_servers",
+                "default": null,
+                "note": "Explicitly paired wired RPC workers only (--rpc host:port,...; at most 8). Generic Wi-Fi/RPC clustering is overruled."
+            },
+            "flash_attention": {
+                "note": "Flash-Decoding's exposed control (-fa on/off) was already present as the flash_attention generation control; no new flag was added for it."
+            }
+        }
     })
 }
 
@@ -786,7 +1032,8 @@ pub(crate) fn list_models_response() -> Result<Value, String> {
             "id": model.path.display().to_string(),
             "object": "model",
             "filename": model.file_name,
-            "size_bytes": model.size_bytes
+            "size_bytes": model.size_bytes,
+            "storage_tier": model.storage_tier.as_str()
         })).collect::<Vec<_>>()
     }))
 }
@@ -817,9 +1064,76 @@ pub(crate) fn mounted_model_discovery_response() -> Value {
         "data": discovery.models.into_iter().map(|model| json!({
             "id": model.path.to_string_lossy().to_string(),
             "filename": model.file_name,
-            "size_bytes": model.size_bytes
+            "size_bytes": model.size_bytes,
+            "storage_tier": model.storage_tier.as_str()
         })).collect::<Vec<_>>()
     })
+}
+
+/// List enumerated whole-disk block devices with their SD-format
+/// eligibility verdicts. Read-only: this endpoint never formats anything.
+/// A device is listed as eligible only when the full gate in
+/// `crate::sd_format` passes; every other device is listed with the
+/// reasons it was rejected, so a caller can tell an absent card from a
+/// rejected eMMC/USB/NVMe disk.
+pub(crate) fn sd_devices_response() -> Value {
+    let devices = sd_format::enumerate_sd_candidates();
+    json!({
+        "object": "sd_devices",
+        "scope": "Read-only enumeration of whole-disk block devices for the one-click SD-format feature. Only a device the eligibility gate passes may be formatted, and only via POST /v1/sd-format with the exact device path and the confirm token. The internal eMMC (/dev/mmcblk0), USB disks, NVMe drives, partitions, mounted devices, and partitioned cards are never eligible.",
+        "data": devices.iter().map(sd_format::device_json).collect::<Vec<_>>()
+    })
+}
+
+/// Handle POST /v1/sd-format. Requires a JSON body with the exact device
+/// path and `"confirm": "FORMAT"`. The loopback-only listener is the only
+/// network protection this API has; the confirm token plus the
+/// eligibility gate (re-checked inside the format action, and again by
+/// the privileged helper) are what keep a stray or mistaken call from
+/// formatting anything.
+fn handle_sd_format_request(mut request: Request) {
+    let value = match read_json_value(&mut request) {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = request.respond(json_response(
+                error.status,
+                json!({"error": {"message": error.message}}),
+            ));
+            return;
+        }
+    };
+    let device = value
+        .get("device")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let confirm = value
+        .get("confirm")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if device.is_empty() || confirm.is_empty() {
+        let _ = request.respond(json_response(
+            400,
+            json!({"error": {"message": "POST /v1/sd-format requires string fields `device` (exact path, e.g. \"/dev/mmcblk1\") and `confirm` (exactly \"FORMAT\")."}}),
+        ));
+        return;
+    }
+    match sd_format::format_sd_card(device, confirm) {
+        Ok(report) => {
+            let _ = request.respond(json_response(
+                200,
+                json!({
+                    "device": report.device,
+                    "formatted": true,
+                    "swap_signature_verified": report.swap_signature_verified,
+                    "swap_active_after": report.swap_active_after,
+                    "steps": report.steps
+                }),
+            ));
+        }
+        Err(error) => {
+            let _ = request.respond(json_response(400, json!({"error": {"message": error}})));
+        }
+    }
 }
 
 /// Expose the canonical target catalog without implying that any entry has been run or verified.
@@ -988,6 +1302,31 @@ pub(crate) fn run_mcp_completion_with_control(
     })
 }
 
+/// Parse the `speculative` completion field into a speculative mode.
+/// Accepts "none" (the default), "ngram-simple", "draft-simple",
+/// "draft-mtp", and "draft-eagle3"; anything else is a 400.
+fn parse_speculative_mode(
+    object: &serde_json::Map<String, Value>,
+) -> Result<inference::SpeculativeMode, ApiError> {
+    let Some(value) = object.get("speculative") else {
+        return Ok(inference::SpeculativeMode::None);
+    };
+    let mode = value
+        .as_str()
+        .ok_or_else(|| ApiError::new(400, "`speculative` must be a string.".to_string()))?;
+    match mode {
+        "none" => Ok(inference::SpeculativeMode::None),
+        "ngram-simple" => Ok(inference::SpeculativeMode::NgramSimple),
+        "draft-simple" => Ok(inference::SpeculativeMode::DraftSimple),
+        "draft-mtp" => Ok(inference::SpeculativeMode::DraftMtp),
+        "draft-eagle3" => Ok(inference::SpeculativeMode::DraftEagle3),
+        _ => Err(ApiError::new(
+            400,
+            "`speculative` must be one of \"none\", \"ngram-simple\", \"draft-simple\", \"draft-mtp\", or \"draft-eagle3\".".to_string(),
+        )),
+    }
+}
+
 fn optional_u32(
     object: &serde_json::Map<String, Value>,
     key: &str,
@@ -1023,11 +1362,61 @@ fn optional_f32(
         .transpose()
 }
 
+fn optional_bool(
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<bool>, ApiError> {
+    object
+        .get(key)
+        .map(|value| {
+            value
+                .as_bool()
+                .ok_or_else(|| ApiError::new(400, format!("`{key}` must be a boolean.")))
+        })
+        .transpose()
+}
+
+fn optional_string(
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<String>, ApiError> {
+    object
+        .get(key)
+        .map(|value| {
+            value
+                .as_str()
+                .map(str::to_string)
+                .ok_or_else(|| ApiError::new(400, format!("`{key}` must be a string.")))
+        })
+        .transpose()
+}
+
+/// Optional filesystem path, bounded like the model path. A present but
+/// empty string means "no path" rather than an error, matching the GUI's
+/// blank-means-default handling.
+fn optional_path(
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<PathBuf>, ApiError> {
+    match optional_string(object, key)? {
+        None => Ok(None),
+        Some(value) if value.trim().is_empty() => Ok(None),
+        Some(value) => {
+            if value.len() > 4096 {
+                return Err(ApiError::new(400, format!("`{key}` is too long.")));
+            }
+            Ok(Some(PathBuf::from(value)))
+        }
+    }
+}
+
 struct StartedCompletion {
     model: String,
     backend: String,
     backend_kind: inference::BackendKind,
     requested_context_size: Option<u32>,
+    context_backend: ContextBackend,
+    safe_cache_types: bool,
     format: CompletionFormat,
     response_format: Option<ResponseFormat>,
     id: String,
@@ -1091,6 +1480,35 @@ fn start_completion(input: CompletionInput) -> Result<StartedCompletion, (u16, V
             .or_else(|| profile.map(|profile| profile.sampling.top_k))
             .unwrap_or(inference::DEFAULT_TOP_K),
         profile,
+        gpu_layers: input.gpu_layers.unwrap_or(inference::DEFAULT_GPU_LAYERS),
+        micro_batch: input.micro_batch.unwrap_or(inference::DEFAULT_MICRO_BATCH),
+        flash_attention: input
+            .flash_attention
+            .unwrap_or(inference::DEFAULT_FLASH_ATTENTION),
+        cache_type_k: input
+            .cache_type_k
+            .unwrap_or_else(|| inference::DEFAULT_CACHE_TYPE_K.to_string()),
+        cache_type_v: input
+            .cache_type_v
+            .unwrap_or_else(|| inference::DEFAULT_CACHE_TYPE_V.to_string()),
+        safe_cache_types: input.safe_cache_types.unwrap_or(false),
+        cache_reuse: input.cache_reuse.unwrap_or(inference::DEFAULT_CACHE_REUSE),
+        slot_save_path: input.slot_save_path.clone(),
+        speculative: input.speculative,
+        draft_model: input.draft_model.clone(),
+        draft_n_max: input.draft_n_max.unwrap_or(inference::DEFAULT_DRAFT_N_MAX),
+        grammar_file: input.grammar_file.clone(),
+        direct_io: input.direct_io.unwrap_or(false),
+        control_vector: input.control_vector.clone(),
+        control_vector_scale: input.control_vector_scale,
+        override_tensor: input.override_tensor.clone(),
+        cpu_moe: input.cpu_moe.unwrap_or(false),
+        n_cpu_moe: input.n_cpu_moe,
+        moe_cache_mib: input.moe_cache_mib,
+        moe_cache_cpu_share: input.moe_cache_cpu_share,
+        lora: input.lora.clone(),
+        lora_scale: input.lora_scale,
+        rpc_servers: input.rpc_servers.clone(),
     };
 
     let requested_context_size = request.context_size;
@@ -1112,6 +1530,8 @@ fn start_completion(input: CompletionInput) -> Result<StartedCompletion, (u16, V
         backend: handle.backend_label,
         backend_kind: handle.backend_kind,
         requested_context_size,
+        context_backend: handle.context_backend,
+        safe_cache_types: input.safe_cache_types.unwrap_or(false),
         format: input.format,
         response_format: input.response_format.clone(),
         id: format!("{id_prefix}-{}-{sequence}", std::process::id()),
@@ -1156,7 +1576,9 @@ fn run_completion(input: CompletionInput) -> (u16, Value) {
                             "error": {"message": error},
                             "cache_context_policy": cache_context_policy(
                                 started.backend_kind,
-                                started.requested_context_size
+                                started.requested_context_size,
+                                &started.context_backend,
+                                started.safe_cache_types
                             )
                         }),
                     );
@@ -1172,9 +1594,11 @@ fn run_completion(input: CompletionInput) -> (u16, Value) {
             json!({
                 "error": {"message": "Local generation was stopped before completion."},
                 "cache_context_policy": cache_context_policy(
-                    started.backend_kind,
-                    started.requested_context_size
-                )
+                                started.backend_kind,
+                                started.requested_context_size,
+                                &started.context_backend,
+                                started.safe_cache_types
+                            )
             }),
         ),
         GenerationResult::Failed(error) => (
@@ -1182,9 +1606,11 @@ fn run_completion(input: CompletionInput) -> (u16, Value) {
             json!({
                 "error": {"message": error},
                 "cache_context_policy": cache_context_policy(
-                    started.backend_kind,
-                    started.requested_context_size
-                )
+                                started.backend_kind,
+                                started.requested_context_size,
+                                &started.context_backend,
+                                started.safe_cache_types
+                            )
             }),
         ),
     }
@@ -1213,11 +1639,42 @@ fn validate_structured_output(
     Ok(())
 }
 
-fn cache_context_policy(backend_kind: inference::BackendKind, context_size: Option<u32>) -> Value {
+fn cache_context_policy(
+    backend_kind: inference::BackendKind,
+    context_size: Option<u32>,
+    context_backend: &ContextBackend,
+    safe_cache_types: bool,
+) -> Value {
+    let (requested_k, requested_v) = match context_backend {
+        ContextBackend::Kv4 {
+            cache_type_k,
+            cache_type_v,
+            ..
+        } => (json!(cache_type_k), json!(cache_type_v)),
+        ContextBackend::Clm { .. } => (Value::Null, Value::Null),
+    };
+    let (effective_k, effective_v) = if safe_cache_types {
+        (inference::SAFE_CACHE_TYPE, inference::SAFE_CACHE_TYPE)
+    } else {
+        match context_backend {
+            ContextBackend::Kv4 {
+                cache_type_k,
+                cache_type_v,
+                ..
+            } => (cache_type_k.as_str(), cache_type_v.as_str()),
+            ContextBackend::Clm { .. } => ("q4_0", "q4_0"),
+        }
+    };
     let requested = json!({
-        "kv_cache": {"k": "q4_0", "v": "q4_0"},
+        "kv_cache": {"k": requested_k, "v": requested_v},
         "rolling_context": {"enabled": true, "keep_prefix_tokens": 1},
-        "context_size_tokens": context_size
+        "context_size_tokens": context_size,
+        "context_backend": {
+            "kind": context_backend.kind_name(),
+            "label": context_backend.label(),
+            "description": context_backend.description(),
+            "state_location": context_backend.state_location().display().to_string()
+        }
     });
     let (backend, unsupported, unknown) = match backend_kind {
         inference::BackendKind::LlamaCpp => (
@@ -1225,10 +1682,10 @@ fn cache_context_policy(backend_kind: inference::BackendKind, context_size: Opti
                 "name": "llama.cpp",
                 "kv_cache": {
                     "can_express_requested_mode": true,
-                    "configured_mode": {"k": "q4_0", "v": "q4_0"},
+                    "configured_mode": {"k": effective_k, "v": effective_v},
                     "effective_mode": Value::Null,
                     "effective_status": "unknown",
-                    "request_mechanism": "--cache-type-k q4_0 --cache-type-v q4_0"
+                    "request_mechanism": format!("--cache-type-k {effective_k} --cache-type-v {effective_v}")
                 },
                 "rolling_context": {
                     "can_express_requested_policy": true,
@@ -1260,7 +1717,11 @@ fn cache_context_policy(backend_kind: inference::BackendKind, context_size: Opti
                     "request_mechanism": "SessionConfig n_keep = 1; model/context-specific shifting is not observable through this adapter"
                 }
             }),
-            json!(["Requested q4_0 K/V cache quantization is unsupported by Cera 0.7.5; the adapter configures F16."]),
+            json!([format!(
+                "Requested {} / {} K/V cache quantization is unsupported by Cera 0.7.5; the adapter configures F16.",
+                requested_k.as_str().unwrap_or("?"),
+                requested_v.as_str().unwrap_or("?")
+            )]),
             json!([
                 "Whether the selected model/context performs rolling context with Cera's shift-capable F16 cache.",
                 "Whether the configured cache mode is effective at runtime; the adapter does not inspect the resulting cache."
@@ -1273,7 +1734,7 @@ fn cache_context_policy(backend_kind: inference::BackendKind, context_size: Opti
         "backend": backend,
         "unsupported": unsupported,
         "unknown": unknown,
-        "scope": "This reports the adapter configuration and backend expressibility, not proof that the runtime or selected model honored the settings."
+        "scope": "This reports the adapter configuration and backend expressibility, not proof that the runtime or selected model honored the settings. The context backend (kv4 or clm) is chosen from the model architecture as config/plumbing only; the runtime may ignore it. --cache-reuse and --slot-save-path are llama-server-only flags and are never passed to the llama-cli subprocess."
     })
 }
 
@@ -1298,7 +1759,9 @@ fn completed_response(
             "backend": started.backend,
             "cache_context_policy": cache_context_policy(
                 started.backend_kind,
-                started.requested_context_size
+                started.requested_context_size,
+                &started.context_backend,
+                started.safe_cache_types
             ),
             "choices": [{
                 "index": 0,
@@ -1313,7 +1776,9 @@ fn completed_response(
             "model": started.model,
             "cache_context_policy": cache_context_policy(
                 started.backend_kind,
-                started.requested_context_size
+                started.requested_context_size,
+                &started.context_backend,
+                started.safe_cache_types
             ),
             "choices": [{
                 "index": 0,
@@ -1330,6 +1795,8 @@ struct StreamingResponseReader {
     model: String,
     backend_kind: inference::BackendKind,
     requested_context_size: Option<u32>,
+    context_backend: ContextBackend,
+    safe_cache_types: bool,
     format: CompletionFormat,
     id: String,
     created: u64,
@@ -1482,7 +1949,12 @@ impl StreamingResponseReader {
         if let Some(text) = self.take_decodable_text(true) {
             self.queue_text(&text, None);
         }
-        let policy = cache_context_policy(self.backend_kind, self.requested_context_size);
+        let policy = cache_context_policy(
+            self.backend_kind,
+            self.requested_context_size,
+            &self.context_backend,
+            self.safe_cache_types,
+        );
         match result {
             GenerationResult::Completed => {
                 let finish_reason = if self.output_limit_reached {
@@ -1591,6 +2063,8 @@ fn streaming_response(
         model: started.model,
         backend_kind: started.backend_kind,
         requested_context_size: started.requested_context_size,
+        context_backend: started.context_backend,
+        safe_cache_types: started.safe_cache_types,
         format: started.format,
         id: started.id,
         created: started.created,
@@ -1641,6 +2115,54 @@ mod tests {
         assert_eq!(input.top_p, Some(0.9));
         assert_eq!(input.top_k, Some(32));
         assert_eq!(input.threads, None);
+    }
+
+    #[test]
+    fn completion_input_accepts_optional_generation_controls() {
+        let input = parse_completion_input(&json!({
+            "model": "/media/models/example.gguf",
+            "prompt": "Continue this sentence",
+            "gpu_layers": 0,
+            "micro_batch": 128,
+            "flash_attention": false,
+            "cache_type_k": "q4_0",
+            "cache_type_v": "q4_0",
+            "safe_cache_types": true,
+            "cache_reuse": 512,
+            "slot_save_path": "/home/test-user/context-state"
+        }))
+        .unwrap();
+        assert_eq!(input.gpu_layers, Some(0));
+        assert_eq!(input.micro_batch, Some(128));
+        assert_eq!(input.flash_attention, Some(false));
+        assert_eq!(input.cache_type_k.as_deref(), Some("q4_0"));
+        assert_eq!(input.cache_type_v.as_deref(), Some("q4_0"));
+        assert_eq!(input.safe_cache_types, Some(true));
+        assert_eq!(input.cache_reuse, Some(512));
+        assert_eq!(
+            input.slot_save_path,
+            Some(PathBuf::from("/home/test-user/context-state"))
+        );
+
+        let invalid = parse_completion_input(&json!({
+            "model": "x.gguf",
+            "prompt": "Hi",
+            "flash_attention": "yes"
+        }));
+        assert!(invalid.is_err());
+        let invalid_batch = parse_completion_input(&json!({
+            "model": "x.gguf",
+            "prompt": "Hi",
+            "micro_batch": "128"
+        }));
+        assert!(invalid_batch.is_err());
+        let blank_path = parse_completion_input(&json!({
+            "model": "x.gguf",
+            "prompt": "Hi",
+            "slot_save_path": "   "
+        }))
+        .unwrap();
+        assert_eq!(blank_path.slot_save_path, None);
     }
 
     #[test]
@@ -1714,6 +2236,56 @@ mod tests {
         assert_eq!(input.top_p, Some(0.9));
         assert_eq!(input.top_k, Some(32));
         assert!(input.prompt.len() <= inference::MAX_PROMPT_BYTES);
+    }
+
+    #[test]
+    fn text_input_accepts_pillar_fields_and_rejects_unknown_speculative_modes() {
+        let input = parse_text_completion_input(
+            &json!({
+                "model": "/media/models/example.gguf",
+                "prompt": "Hi",
+                "speculative": "ngram-simple",
+                "draft_n_max": 5,
+                "grammar_file": "/tmp/grammar.gbnf",
+                "direct_io": true,
+                "override_tensor": "blk.0.ffn_.*_exps.=CPU",
+                "cpu_moe": true,
+                "n_cpu_moe": 2,
+                "moe_cache_mib": 256,
+                "moe_cache_cpu_share": 0.25,
+                "rpc_servers": "192.168.1.2:50052"
+            }),
+            false,
+        )
+        .unwrap();
+        assert_eq!(input.speculative, inference::SpeculativeMode::NgramSimple);
+        assert_eq!(input.draft_n_max, Some(5));
+        assert_eq!(input.grammar_file, Some(PathBuf::from("/tmp/grammar.gbnf")));
+        assert_eq!(input.direct_io, Some(true));
+        assert_eq!(
+            input.override_tensor.as_deref(),
+            Some("blk.0.ffn_.*_exps.=CPU")
+        );
+        assert_eq!(input.cpu_moe, Some(true));
+        assert_eq!(input.n_cpu_moe, Some(2));
+        assert_eq!(input.moe_cache_mib, Some(256));
+        assert_eq!(input.moe_cache_cpu_share, Some(0.25));
+        assert_eq!(input.rpc_servers.as_deref(), Some("192.168.1.2:50052"));
+
+        assert!(parse_text_completion_input(
+            &json!({
+                "model": "/media/models/example.gguf",
+                "prompt": "Hi",
+                "speculative": "draft-magic"
+            }),
+            false,
+        )
+        .is_err());
+        let defaulted =
+            parse_text_completion_input(&json!({"model": "x.gguf", "prompt": "Hi"}), false)
+                .unwrap();
+        assert_eq!(defaulted.speculative, inference::SpeculativeMode::None);
+        assert_eq!(defaulted.direct_io, None);
     }
 
     #[test]
@@ -1880,18 +2452,29 @@ mod tests {
 
     #[test]
     fn cache_context_policy_distinguishes_requested_supported_and_unknown_settings() {
-        let llama = cache_context_policy(inference::BackendKind::LlamaCpp, Some(4096));
-        assert_eq!(llama["requested"]["kv_cache"]["k"], "q4_0");
+        let backend = crate::context::select_context_backend(None, None, "iq4_nl", "q4_0", 256);
+        let llama = cache_context_policy(
+            inference::BackendKind::LlamaCpp,
+            Some(4096),
+            &backend,
+            false,
+        );
+        assert_eq!(llama["requested"]["kv_cache"]["k"], "iq4_nl");
         assert_eq!(llama["requested"]["kv_cache"]["v"], "q4_0");
         assert_eq!(
             llama["requested"]["rolling_context"]["keep_prefix_tokens"],
             1
         );
         assert_eq!(llama["requested"]["context_size_tokens"], 4096);
+        assert_eq!(llama["requested"]["context_backend"]["kind"], "kv4");
         assert_eq!(llama["backend"]["name"], "llama.cpp");
         assert_eq!(
             llama["backend"]["kv_cache"]["can_express_requested_mode"],
             true
+        );
+        assert_eq!(
+            llama["backend"]["kv_cache"]["configured_mode"]["k"],
+            "iq4_nl"
         );
         assert_eq!(llama["backend"]["kv_cache"]["effective_status"], "unknown");
         assert_eq!(
@@ -1901,7 +2484,27 @@ mod tests {
         assert_eq!(llama["unsupported"], json!([]));
         assert_eq!(llama["unknown"].as_array().unwrap().len(), 2);
 
-        let cera = cache_context_policy(inference::BackendKind::Cera, None);
+        let safe =
+            cache_context_policy(inference::BackendKind::LlamaCpp, Some(4096), &backend, true);
+        assert_eq!(safe["requested"]["kv_cache"]["k"], "iq4_nl");
+        assert_eq!(safe["backend"]["kv_cache"]["configured_mode"]["k"], "q4_0");
+        assert_eq!(safe["backend"]["kv_cache"]["configured_mode"]["v"], "q4_0");
+
+        let clm = crate::context::select_context_backend(
+            Some("rwkv"),
+            Some(PathBuf::from("/home/test-user/state")),
+            "iq4_nl",
+            "q4_0",
+            256,
+        );
+        let recurrent = cache_context_policy(inference::BackendKind::LlamaCpp, None, &clm, false);
+        assert_eq!(recurrent["requested"]["context_backend"]["kind"], "clm");
+        assert_eq!(
+            recurrent["requested"]["context_backend"]["state_location"],
+            "/home/test-user/state/recurrent-state.clm"
+        );
+
+        let cera = cache_context_policy(inference::BackendKind::Cera, None, &backend, false);
         assert_eq!(cera["backend"]["name"], "Cera v0.7.5");
         assert_eq!(
             cera["backend"]["kv_cache"]["can_express_requested_mode"],
@@ -1981,6 +2584,10 @@ mod tests {
             backend: "llama.cpp".to_string(),
             backend_kind: inference::BackendKind::LlamaCpp,
             requested_context_size: Some(4096),
+            context_backend: crate::context::select_context_backend(
+                None, None, "iq4_nl", "q4_0", 256,
+            ),
+            safe_cache_types: false,
             format: CompletionFormat::Chat,
             response_format: None,
             id: "chatcmpl-test".to_string(),
@@ -2029,6 +2636,10 @@ mod tests {
             model: "/media/model.gguf".to_string(),
             backend_kind: inference::BackendKind::LlamaCpp,
             requested_context_size: None,
+            context_backend: crate::context::select_context_backend(
+                None, None, "iq4_nl", "q4_0", 256,
+            ),
+            safe_cache_types: false,
             format,
             id: "cmpl-test".to_string(),
             created: 1,
@@ -2145,6 +2756,10 @@ mod tests {
             model: "/media/model.gguf".to_string(),
             backend_kind: inference::BackendKind::LlamaCpp,
             requested_context_size: None,
+            context_backend: crate::context::select_context_backend(
+                None, None, "iq4_nl", "q4_0", 256,
+            ),
+            safe_cache_types: false,
             format: CompletionFormat::Text,
             id: "cmpl-test".to_string(),
             created: 1,
@@ -2278,6 +2893,47 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("model/runtime compatibility result"));
+    }
+
+    #[test]
+    fn cluster_endpoint_returns_live_snapshot_and_is_get_only() {
+        let response = send_test_http_request("GET", "/v1/cluster", b"");
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let output: Value = serde_json::from_str(response_body(&response)).unwrap();
+        assert_eq!(output["object"], "cluster_status");
+        // On this host there is no device attached: standalone, no nodes.
+        assert_eq!(output["mode"], "Standalone");
+        assert_eq!(output["node_count"], 0);
+        assert_eq!(output["worker_port"], 18080);
+        assert_eq!(output["worker_device_path"], "/data/local/tmp/ai_worker");
+        assert!(output["scope"]
+            .as_str()
+            .unwrap()
+            .contains("does not by itself mean inference is offloaded"));
+        assert_eq!(output["offload"]["available"], false);
+        assert_eq!(output["offload"]["rpc_port"], 50052);
+        assert_eq!(output["offload"]["endpoint"], Value::Null);
+
+        let post_response = send_test_http_request("POST", "/v1/cluster", b"");
+        assert!(post_response.starts_with("HTTP/1.1 405"));
+        let error: Value = serde_json::from_str(response_body(&post_response)).unwrap();
+        assert_eq!(error["error"]["message"], "Use GET for /v1/cluster.");
+    }
+
+    #[test]
+    fn capabilities_endpoint_includes_cluster_observations() {
+        let response = send_test_http_request("GET", "/v1/capabilities", b"");
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let output: Value = serde_json::from_str(response_body(&response)).unwrap();
+        let cluster = &output["cluster"];
+        assert!(cluster["adb_installed"].is_boolean());
+        assert!(cluster["worker_binary_installed"].is_boolean());
+        assert!(cluster["usb_net_interfaces"].is_array());
+        assert_eq!(cluster["live_endpoint"], "GET /v1/cluster");
+        assert!(cluster["scope"]
+            .as_str()
+            .unwrap()
+            .contains("does not by itself mean inference is offloaded"));
     }
 
     #[test]

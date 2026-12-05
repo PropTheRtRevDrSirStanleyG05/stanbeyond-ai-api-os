@@ -1,0 +1,68 @@
+#!/bin/sh
+# STANBEYOND USB-cluster net helper. Invoked by udev-triggered
+# oneshot systemd units; also safe to run by hand.
+#
+#   stanbeyond-cluster-net link <iface>   bring a usb*/enx* link up, ask for a rescan
+#   stanbeyond-cluster-net rescan         ask the GUI for an immediate rescan
+#
+# Best-effort only: always exits 0. Never configures addresses,
+# never touches internal storage, and never fails the boot.
+set -u
+
+FLAG_DIR="/run/stanbeyond"
+FLAG_FILE="$FLAG_DIR/cluster-rescan"
+
+log() {
+    echo "stanbeyond-cluster-net: $*"
+}
+
+rescan() {
+    if mkdir -p "$FLAG_DIR" 2>/dev/null; then
+        if touch "$FLAG_FILE" 2>/dev/null; then
+            chmod 0644 "$FLAG_FILE" 2>/dev/null || true
+            log "rescan requested"
+        else
+            log "could not touch $FLAG_FILE; GUI timer poll still applies"
+        fi
+    else
+        log "could not create $FLAG_DIR; GUI timer poll still applies"
+    fi
+}
+
+link() {
+    iface="${1:-}"
+    case "$iface" in
+        usb*|enx*)
+            ;;
+        *)
+            log "refusing unexpected interface name: '$iface'"
+            exit 0
+            ;;
+    esac
+    if command -v ip >/dev/null 2>&1; then
+        if ip link set dev "$iface" up 2>/dev/null; then
+            log "brought $iface up"
+        else
+            log "could not bring $iface up (it may already be up or gone)"
+        fi
+    else
+        log "ip command not found; skipping link-up for $iface"
+    fi
+    # No DHCP is forced: ADB forwarding needs no IP address, and a
+    # USB-net peer is discovered by link state alone for now.
+    rescan
+}
+
+case "${1:-}" in
+    link)
+        link "${2:-}"
+        ;;
+    rescan)
+        rescan
+        ;;
+    *)
+        log "usage: $0 {link <iface>|rescan}"
+        ;;
+esac
+
+exit 0

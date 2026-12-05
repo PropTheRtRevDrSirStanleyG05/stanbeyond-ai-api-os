@@ -1,5 +1,7 @@
 mod api;
 mod chat;
+mod cluster;
+mod context;
 mod gguf;
 mod gui;
 mod hardware;
@@ -10,6 +12,7 @@ mod memory_estimate;
 mod model_library;
 mod model_profiles;
 mod mounted_models;
+mod sd_format;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut arguments = std::env::args().skip(1);

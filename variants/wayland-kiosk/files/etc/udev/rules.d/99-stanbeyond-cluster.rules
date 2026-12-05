@@ -1,0 +1,21 @@
+# STANBEYOND USB clustering (wired ADB / USB network).
+#
+# Two triggers, both best-effort and boot-safe:
+#
+# 1. An Android/ChromeOS ADB interface appears or disappears. The
+#    interface class ff / subclass 42 / protocol 01 is the ADB
+#    interface. TAG+="uaccess" gives the logged-in seat user (the
+#    kiosk user) access to the device node, so no group change and no
+#    boot-chain change is needed. The oneshot service only asks the
+#    GUI for an immediate rescan; the GUI supervisor owns all
+#    policy (push, ping, mode switching).
+# 2. A USB network interface (usb0, enx<MAC>) appears or disappears.
+#    The templated service brings the link up and asks the GUI for a
+#    rescan. No DHCP is forced: ADB forwarding needs no IP, and a
+#    USB-net peer is discovered by link state alone for now.
+#
+# Nothing here starts a long-running service and nothing here can
+# fail the boot: both services are oneshot, the helper always exits
+# 0, and a missing helper or a missing /run only logs.
+ACTION=="add|remove", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_interface", ATTR{bInterfaceClass}=="ff", ATTR{bInterfaceSubClass}=="42", ATTR{bInterfaceProtocol}=="01", TAG+="uaccess", TAG+="systemd", ENV{SYSTEMD_WANTS}="stanbeyond-cluster-scan.service"
+ACTION=="add|remove", SUBSYSTEM=="net", KERNEL=="usb*|enx*", TAG+="systemd", ENV{SYSTEMD_WANTS}="stanbeyond-cluster-link@%k.service"

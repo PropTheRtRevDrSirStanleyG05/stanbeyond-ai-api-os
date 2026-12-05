@@ -1,0 +1,87 @@
+#!/bin/sh
+# Tiered disk-backed swap for the N4000 (HP Stream, 4GB RAM).
+# Tiers, by swapon priority (higher is used first; ZRAM zstd 2GB at
+# priority 100 sits above all of these):
+#   eMMC overflow swap partition ...... priority 50
+#   dedicated microSD raw-block swap .. priority 10
+# Best-effort only: missing devices, missing signatures, and failed
+# swapon calls are logged and this script always exits 0, so swap can
+# never fail the boot. NOTHING is ever formatted here: a device is only
+# swapped on if blkid already reports a swap signature on it. The
+# dedicated microSD card must be prepared once (see the kiosk GUI's
+# "Format SD card for swap" action, or the kiosk README /
+# docs/BOOT_IMAGE.md for the exact manual mkswap command); until then
+# the card is logged and skipped.
+set -u
+
+log() {
+    echo "stanbeyond-tiered-swap: $*"
+}
+
+is_swap() {
+    # $1 = device path; true only if blkid sees a swap signature.
+    sig_type="$(blkid -o value -s TYPE -- "$1" 2>/dev/null || true)"
+    [ "$sig_type" = "swap" ]
+}
+
+already_active() {
+    # $1 = device path; true if already in /proc/swaps.
+    grep -qs "^$1[[:space:]]" /proc/swaps 2>/dev/null
+}
+
+try_swapon() {
+    # $1 = device, $2 = priority, $3 = extra swapon args (may be empty).
+    dev="$1"; prio="$2"; extra="${3:-}"
+    if already_active "$dev"; then
+        log "$dev already active, skipping"
+        return 0
+    fi
+    # shellcheck disable=SC2086
+    if swapon $extra -p "$prio" -- "$dev" 2>/dev/null; then
+        log "activated $dev at priority $prio"
+    else
+        log "could not activate $dev at priority $prio"
+    fi
+}
+
+# eMMC: non-removable MMC devices (usually /dev/mmcblk0). Only existing
+# TYPE=swap partitions (or a whole-device swap signature) are activated,
+# at priority 50. No partition is ever created or formatted here.
+for sysdev in /sys/block/mmcblk*; do
+    [ -r "$sysdev/removable" ] || continue
+    [ "$(cat "$sysdev/removable" 2>/dev/null)" = "0" ] || continue
+    disk="/dev/$(basename "$sysdev")"
+    for dev in "$disk" "$disk"p*; do
+        [ -b "$dev" ] || continue
+        if is_swap "$dev"; then
+            try_swapon "$dev" 50
+        fi
+    done
+done
+
+# microSD: removable MMC devices (usually /dev/mmcblk1, or the removable
+# /dev/mmcblk0 on machines where the eMMC is elsewhere). Only a device
+# that already carries a swap signature is activated, at priority 10,
+# with a one-time discard. A card with a filesystem or partitions and no
+# swap signature is left alone and logged.
+sd_found=0
+for sysdev in /sys/block/mmcblk*; do
+    [ -r "$sysdev/removable" ] || continue
+    [ "$(cat "$sysdev/removable" 2>/dev/null)" = "1" ] || continue
+    sd_found=1
+    disk="/dev/$(basename "$sysdev")"
+    signed=0
+    for dev in "$disk" "$disk"p*; do
+        [ -b "$dev" ] || continue
+        if is_swap "$dev"; then
+            signed=1
+            try_swapon "$dev" 10 "--discard=once"
+        fi
+    done
+    if [ "$signed" = "0" ]; then
+        log "no swap signature on removable $disk; skipping (prepare the dedicated card once with the GUI's 'Format SD card for swap' action, or mkswap by hand — see docs/BOOT_IMAGE.md)"
+    fi
+done
+[ "$sd_found" = "1" ] || log "no removable MMC device present; microSD tier skipped"
+
+exit 0

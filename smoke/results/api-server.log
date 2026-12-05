@@ -1,0 +1,2 @@
+STANBEYOND local API listening at http://127.0.0.1:18131 (loopback only; no authentication)
+Endpoints: GET /health, GET /v1/models, GET /v1/mounted-models, GET /v1/profiles, GET /v1/capabilities, GET /v1/cluster, GET /v1/sd-devices, POST /v1/inspect, POST /v1/completions, POST /v1/chat/completions, POST /v1/sd-format

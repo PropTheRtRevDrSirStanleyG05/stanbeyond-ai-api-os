@@ -1,0 +1,14 @@
+[Unit]
+Description=Tiered swap: eMMC overflow (priority 50) and dedicated microSD raw swap (priority 10)
+After=local-fs.target
+Before=zramswap.service
+
+[Service]
+Type=oneshot
+# Best-effort only: the helper logs and always exits 0, and it never
+# formats anything, so absent devices can never fail the boot.
+ExecStart=/usr/local/bin/stanbeyond-tiered-swap
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

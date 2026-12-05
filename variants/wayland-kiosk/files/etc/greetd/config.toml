@@ -2,10 +2,16 @@
 [terminal]
 vt = 1
 
-# Fall back to a text login prompt if the kiosk session exits.
+# Fall back to a text shell if the kiosk session exits.
+# The fallback user MUST be "_greetd": that is the system user the Debian
+# greetd package itself creates in its postinst (group _greetd, home
+# /var/lib/greetd). There is no "greeter" user on a Debian system, and
+# naming one here makes the fallback fail exactly when it is needed most:
+# greetd cannot start the default session, hits its restart limit, and the
+# boot log stays frozen on screen with no login prompt.
 [default_session]
 command = "/usr/sbin/agreety --cmd /bin/sh"
-user = "greeter"
+user = "_greetd"
 
 # The normal boot path runs the unchanged AI Appliance GUI under Cage.
 [initial_session]

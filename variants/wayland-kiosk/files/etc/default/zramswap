@@ -1,0 +1,7 @@
+# zram-tools configuration for the N4000 (4GB RAM).
+# zstd-compressed ZRAM at 50% of RAM = 2GB, highest swap priority (100),
+# so it is used before any disk-backed swap tier. See zramswap(1) and
+# /usr/share/doc/zram-tools/ for the variable names.
+ALGO=zstd
+PERCENT=50
+PRIORITY=100
