@@ -1,0 +1,156 @@
+# Build the Wayland kiosk ISO in GitHub Actions and attach it to a release.
+#
+# Why this exists: the ISO cannot be uploaded to GitHub from the
+# sandbox — the browser file transfer, Muse storage, and the GitHub
+# connector's 16 MB text-only push all refuse it, and the command-line
+# tool is not signed in. Building the ISO inside Actions removes the
+# upload problem entirely: the file is produced on the runner and
+# attached to the release from there with the workflow's own token.
+#
+# Runner change (2026-12-13): Synthexis KeimKern Studio is the image's
+# only AI runner. This workflow checks out BOTH repos — this OS repo
+# and synthexis-keimkern-studio pinned at v0.2.0
+# (ec5df829f57489e37bff8c4e65ce71f58a6420a9) — and
+# scripts/stage-synthexis-runner.sh builds seedcore-lab from that
+# source with -C target-cpu=goldmont-plus (N4000 has NO AVX) and
+# --no-default-features. There are no llama.cpp variant builds.
+#
+# USB clustering (2026-12-13): the image also carries the Android
+# cluster worker — the full Synthexis runner for aarch64 Android
+# (synthexis-cluster-worker/, same pin), staged at
+# /usr/share/stanbeyond/synthexis-cluster/seedcore-lab-android and
+# pushed ephemerally over wired ADB at runtime. Building it needs
+# the Android NDK + cargo-ndk + the aarch64-linux-android Rust
+# target, restored in the container step below (pinned NDK
+# 26.3.11579264, the version known good locally).
+#
+# Checkpoint caveat (read before running): keimkern-scaled.ckpt is
+# gitignored in the Synthexis repo (*.ckpt), so the pinned checkout
+# does NOT contain it. Supply checkpoint_url pointing at the core
+# checkpoint file (626279 bytes); the staging script verifies its
+# sha256 against the pin and fails loudly on mismatch or absence.
+# Seeded flagship weights/sources/licenses are held back and must
+# never be supplied here. Without checkpoint_url the build fails at
+# the staging step by design — it never ships an image with no runner.
+#
+# What it does (manual trigger only, nothing runs on push):
+#   1. Frees disk on the ubuntu-24.04 runner (dotnet/Android/GHC).
+#   2. Checks out this repo and pinned Synthexis into synthexis-src/.
+#   3. Runs scripts/build-wayland-kiosk-image.sh inside a privileged
+#      debian:trixie container, as a non-root builder user with
+#      passwordless sudo (the script refuses to run as root). The
+#      container installs live-build + Rust + qemu-user (the staging
+#      script's no-AVX smoke gate) + the pinned Android NDK and
+#      cargo-ndk for the cluster worker: no cmake, no Vulkan/shaderc.
+#   4. Attaches the built ISO to the chosen release tag with gh.
+#
+# Known risks (unproven until the first run):
+#   - Disk: live-build wants ~15 GB free; a stock runner has ~14 GB.
+#     The free-disk step usually reclaims 20+ GB. The pinned NDK
+#     adds ~2 GB extracted inside the container.
+#   - Time: one Rust GUI build + one seedcore-lab build + one
+#     aarch64 Android worker build (full Synthexis lib) + NDK
+#     download + live-build; timeout is 4 hours.
+#   - live-build inside a privileged container is a known pattern, but
+#     has never been tried with this repo's config.
+name: Build Wayland kiosk ISO
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to attach the ISO to (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+      attach_to_release:
+        description: "Attach the built ISO to the release (yes/no)"
+        required: true
+        default: "yes"
+      checkpoint_url:
+        description: "URL of keimkern-scaled.ckpt (core checkpoint only; sha256-verified by the staging script). Required: the checkpoint is not in the Synthexis git tag."
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-iso:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          sudo docker image prune -af || true
+          df -h
+
+      - uses: actions/checkout@v4
+
+      - name: Check out pinned Synthexis runner source
+        uses: actions/checkout@v4
+        with:
+          repository: PropTheRtRevDrSirStanleyG05/synthexis-keimkern-studio
+          ref: ec5df829f57489e37bff8c4e65ce71f58a6420a9
+          path: synthexis-src
+
+      - name: Fetch KeimKern core checkpoint (sha256-verified at staging)
+        if: inputs.checkpoint_url != ''
+        run: |
+          curl -fsSL "${{ inputs.checkpoint_url }}" \
+            -o synthexis-src/keimkern-scaled.ckpt
+          ls -lh synthexis-src/keimkern-scaled.ckpt
+          sha256sum synthexis-src/keimkern-scaled.ckpt
+
+      - name: Build ISO in privileged Debian container
+        run: |
+          docker run --privileged --rm \
+            -v "$PWD:/work" -w /work \
+            -e BUILD_JOBS=2 \
+            -e SYNTHEXIS_SRC=/work/synthexis-src \
+            debian:trixie bash -lc '
+              set -euo pipefail
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update -qq
+              apt-get install -y -qq live-build debootstrap qemu-utils xorriso \
+                squashfs-tools git python3 sudo file curl ca-certificates \
+                binutils pkg-config qemu-user unzip
+              # Pinned Android NDK for the USB-cluster worker build
+              # (scripts/build-synthexis-android-worker.sh discovers
+              # it via ANDROID_NDK_HOME). Same version as local.
+              curl -fsSL -o /tmp/android-ndk.zip \
+                https://dl.google.com/android/repository/android-ndk-r26d-linux.zip
+              unzip -q /tmp/android-ndk.zip -d /opt
+              mv /opt/android-ndk-r26d /opt/android-ndk
+              rm /tmp/android-ndk.zip
+              ls /opt/android-ndk/toolchains/llvm/prebuilt
+              useradd -m -s /bin/bash builder
+              echo "builder ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/builder
+              chmod 0440 /etc/sudoers.d/builder
+              chown -R builder:builder /work
+              su builder -c "
+                set -euo pipefail
+                curl --proto \"=https\" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+                export PATH=\"\$HOME/.cargo/bin:\$PATH\"
+                rustup target add aarch64-linux-android
+                cargo install cargo-ndk --locked --version 4.1.2
+                cd /work
+                export TMPDIR=/tmp
+                export SYNTHEXIS_SRC=/work/synthexis-src
+                export ANDROID_NDK_HOME=/opt/android-ndk
+                scripts/build-wayland-kiosk-image.sh
+              "
+            '
+          ls -lh stanbeyond-appliance-wayland-kiosk-amd64.hybrid.iso
+          sha256sum stanbeyond-appliance-wayland-kiosk-amd64.hybrid.iso
+
+      - name: Attach ISO to release
+        if: inputs.attach_to_release == 'yes'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${{ inputs.release_tag }}" \
+            stanbeyond-appliance-wayland-kiosk-amd64.hybrid.iso --clobber
+          gh release view "${{ inputs.release_tag }}" --json assets \
+            --jq '.assets[] | "\(.name) \(.size) bytes"'
