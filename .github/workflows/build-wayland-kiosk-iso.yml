@@ -108,7 +108,7 @@ jobs:
           docker run --privileged --rm \
             -v "$PWD:/work" -w /work \
             -e BUILD_JOBS=2 \
-            -e SYNTHEXIS_SRC=/work/synthexis-src \
+            -e SYNTHEXIS_SRC=/opt/synthexis-src \
             debian:trixie bash -lc '
               set -euo pipefail
               export DEBIAN_FRONTEND=noninteractive
@@ -149,7 +149,13 @@ jobs:
                 -type f \( -name "*.hook.chroot" \
                 -o -path "*/usr/local/bin/*" \) \
                 -exec chmod +x {} + || true
-              chown -R builder:builder /work
+              # Move the pinned Synthexis checkout OUT of /work:
+              # nested inside this repo, Cargo refuses to build
+              # seedcore-lab ("current package believes it is in a
+              # workspace when it is not", run 49153949584), and a
+              # workspace.exclude entry does not cure that (tested).
+              mv /work/synthexis-src /opt/synthexis-src
+              chown -R builder:builder /work /opt/synthexis-src
               su builder -c "
                 set -euo pipefail
                 curl --proto \"=https\" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
@@ -158,7 +164,7 @@ jobs:
                 cargo install cargo-ndk --locked --version 4.1.2
                 cd /work
                 export TMPDIR=/tmp
-                export SYNTHEXIS_SRC=/work/synthexis-src
+                export SYNTHEXIS_SRC=/opt/synthexis-src
                 export ANDROID_NDK_HOME=/opt/android-ndk
                 scripts/build-wayland-kiosk-image.sh
               "
