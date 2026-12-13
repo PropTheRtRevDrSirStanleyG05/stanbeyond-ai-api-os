@@ -153,7 +153,7 @@ package_is_installed() {
         END { exit !found }
     ' "$tmpdir/dpkg-status"
 }
-for package in cage greetd xwayland seatd libpam-systemd libwayland-egl1 zram-tools sudo android-sdk-platform-tools; do
+for package in cage greetd xwayland seatd libpam-systemd libwayland-egl1 zram-tools sudo adb; do
     if ! package_is_installed "$package"; then
         echo "Required package is not installed in the image: $package" >&2
         exit 1
