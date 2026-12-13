@@ -159,7 +159,12 @@ for package in cage greetd xwayland seatd libpam-systemd libwayland-egl1 zram-to
         exit 1
     fi
 done
-for package in xserver-xorg xserver-xorg-core lightdm lightdm-gtk-greeter openbox python3-xdg libvulkan1 mesa-vulkan-drivers libgomp1; do
+# libvulkan1 is NOT banned: libgl1-mesa-dri (required for the GUI's
+# GL path on the UHD 600) hard-depends on the Vulkan loader library
+# in Debian Trixie, so banning it made the image unverifiable
+# (Actions run 49155991906 built a complete ISO, then failed here).
+# The loader alone ships no drivers; mesa-vulkan-drivers stays banned.
+for package in xserver-xorg xserver-xorg-core lightdm lightdm-gtk-greeter openbox python3-xdg mesa-vulkan-drivers libgomp1; do
     if package_is_installed "$package"; then
         echo "Desktop package should not be installed in the kiosk image: $package" >&2
         exit 1
