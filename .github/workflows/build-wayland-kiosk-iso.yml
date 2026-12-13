@@ -113,9 +113,17 @@ jobs:
               set -euo pipefail
               export DEBIAN_FRONTEND=noninteractive
               apt-get update -qq
+              # build-essential: cargo needs a C linker (cc) for every
+              # build script / final link — run 49150156015 died with
+              # exit 101 in ~66s because the container had none.
+              # libwayland/libxkbcommon/libx11/libgl/libegl dev: the
+              # eframe GUI (wayland + x11 + glow) links against them.
               apt-get install -y -qq live-build debootstrap qemu-utils xorriso \
                 squashfs-tools git python3 sudo file curl ca-certificates \
-                binutils pkg-config qemu-user unzip
+                binutils pkg-config qemu-user unzip build-essential \
+                libwayland-dev libxkbcommon-dev libx11-dev libxcursor-dev \
+                libxrandr-dev libxi-dev libgl1-mesa-dev libegl1-mesa-dev \
+                libssl-dev perl
               # Pinned Android NDK for the USB-cluster worker build
               # (scripts/build-synthexis-android-worker.sh discovers
               # it via ANDROID_NDK_HOME). Same version as local.
