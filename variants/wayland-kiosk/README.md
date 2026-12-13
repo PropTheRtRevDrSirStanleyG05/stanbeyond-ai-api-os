@@ -1,10 +1,20 @@
-# Separate Wayland kiosk prototype
+# Wayland kiosk variant — the appliance session
 
-This variant replaces only the desktop/session startup layer. It keeps the Debian live boot, unprivileged `appliance` account, existing Rust AI Appliance Console, llama.cpp CPU runtime, model/profile behavior, loopback API, optional MCP mode, and current graphics/runtime package selections.
+This is the appliance image: Debian live boot, unprivileged
+`appliance` account, greetd + Cage presenting the kiosk GUI, and the
+Synthexis KeimKern Studio runner (`seedcore-lab --serve
+127.0.0.1:8765 --checkpoint keimkern-scaled.ckpt`, default model
+`orion-synthexis`, tier attribution on every answer) as the only AI
+engine. This repo owns the OS and hardware optimizations; Synthexis
+owns intelligence. The runner binds loopback only — never LAN, tunnel,
+or proxy. Seeded weights are held back (seedify your own; the source
+license travels with the seed). The N4000 has **no AVX**; the runner
+is built `target-cpu=goldmont-plus` and VEX-scanned
+([`docs/SYNTHEXIS_RUNNER_SMOKE.md`](../../docs/SYNTHEXIS_RUNNER_SMOKE.md)).
 
 ## Startup design
 
-`greetd` takes over tty1 and starts the unchanged GUI through `Cage`, a Wayland kiosk compositor that presents one maximized application. The app runs as the existing `appliance` user. If the kiosk session exits, `greetd` falls back to its included text greeter (as the `_greetd` user — the account Debian's greetd package actually creates). This remains a normal compositor-based GUI session; it is not a framebuffer-only or direct DRM/KMS application.
+`greetd` takes over tty1 and starts the GUI through `Cage`, a Wayland kiosk compositor that presents one maximized application. The app runs as the existing `appliance` user. If the kiosk session exits, `greetd` falls back to its included text greeter (as the `_greetd` user — the account Debian's greetd package actually creates). This remains a normal compositor-based GUI session; it is not a framebuffer-only or direct DRM/KMS application.
 
 ## Boot fix (2026-12-04)
 
@@ -40,10 +50,9 @@ result below and static verification do not prove it.
 
 ## N4000 hardware tuning and tiered swap (2026-12-05)
 
-For the HP Stream target (Celeron N4000, UHD 600, 4GB RAM), from the
-Chat 1 plan. All of this is **unmeasured on the N4000**: no ISO was
-built here and no laptop test has happened, so no speed or token result
-is claimed.
+For the HP Stream target (Celeron N4000, UHD 600, 4GB RAM). All of
+this is **unmeasured on the N4000**: no laptop test has happened, so
+no speed or token result is claimed.
 
 **Applied at boot:**
 
@@ -122,32 +131,49 @@ never point it at the eMMC or the boot USB stick. An eMMC overflow
 partition, if wanted, must likewise be created by hand — the image
 never repartitions a disk.
 
-**USB SSD model storage:** a udev rule mounts USB block partitions
-read-only (`ro,noatime`) at `/mnt/usb_models` for mmap GGUF use, first
-device only. No swap or page pool is ever written to the USB SSD.
+**USB storage:** a udev rule mounts USB block partitions
+read-only (`ro,noatime`) at `/mnt/usb_models` for user files (e.g. a
+seeded-expert library the user seedified themselves), first device
+only. No swap or page pool is ever written to the USB SSD.
 
-## USB clustering (2026-12-05)
+## Synthexis KeimKern runner (2026-12-13)
 
-Wired ADB clustering for Android/ChromeOS devices, from the Chat 2
-final decision (ADB ephemeral push; Wi-Fi clustering was overruled).
-The GUI discovers USB network interfaces and ADB devices, pushes a
-small Rust worker to `/data/local/tmp/ai_worker`, forwards
-`tcp:18080`, and runs it in the foreground of an `adb shell` session
-so it dies on unplug. The header badge shows Standalone vs Cluster;
-a mode switch is deferred while a generation runs and applied when
-it finishes. A udev rule (ADB interface `ff/42/01`,
-`TAG+="uaccess"` so the kiosk user can open the device, plus a
-USB-net rule) triggers two oneshot units that only bring the link up
-and touch a rescan flag — the helper always exits 0, so clustering
-can never fail the boot. The image gains the
-`android-sdk-platform-tools` package (adb) and ships the worker
-binary at `/usr/share/stanbeyond/ai_worker` when staged with
-`scripts/build-ai-worker-android.sh`; without it the GUI reports
-"worker not installed" and pushes nothing. Generation still runs
-locally in both modes (worker protocol v1 is ping/info/shutdown
-only); no inference offload and no N4000 speed claim. Full design,
-on-laptop test steps, and what could not be verified without real
-devices: [`docs/USB_CLUSTERING.md`](../../docs/USB_CLUSTERING.md).
+Synthexis KeimKern Studio is the image's only AI runner; the OS scope
+is the OS plus hardware optimizations. `stanbeyond-synthexis.service`
+runs `seedcore-lab --serve 127.0.0.1:8765` (loopback only) as the
+dedicated `stanbeyond-synthexis` system user, with the KeimKern core
+checkpoint at `/usr/share/stanbeyond/synthexis/keimkern-scaled.ckpt`
+and the user-seeded-expert library at
+`/var/lib/stanbeyond/synthexis/library` — volatile on the live overlay
+by default, persistent when booted with the opt-in `STANBEYOND_DATA`
+entry. Seeded flagship weights/sources/licenses are held back and
+never ship; users seedify their own models into the library. The
+kiosk does not depend on the runner: greetd/Cage and the GUI boot
+whether or not it is up. The binary is built at image-build time from
+pinned Synthexis v0.2.0 source with `-C target-cpu=goldmont-plus`
+(the N4000 has no AVX; the staging script records an objdump VEX
+count — hits are runtime-dispatched dependency SIMD — and, when
+qemu-x86_64 is present, gates on a no-AVX CPU-model smoke)
+and `--no-default-features` (no wgpu/tree-sitter). See
+`scripts/stage-synthexis-runner.sh`. Wired USB clustering (below) is
+the current design; the llama-era RPC worker stays gone.
+
+## USB clustering (wired ADB node)
+
+Design contract: [`docs/USB_CLUSTERING.md`](../../docs/USB_CLUSTERING.md)
+(supersedes the old detection-only scope). A udev rule tags the ADB
+interface (`ff/42/01`) `uaccess`; the appliance polls `adb devices -l`
+(only state `device` usable; detection can never fail the boot) and
+brings an authorized phone up as a full Synthexis runner node: ADB
+zero-install ephemeral push to
+`/data/local/tmp/stanbeyond-synthexis/{seedcore-lab,keimkern-scaled.ckpt,library/}`,
+device loopback `127.0.0.1:8765`, `adb forward tcp:18765`, laptop node
+URL `http://127.0.0.1:18765`. Wired only, no installed app, worker
+process dies on unplug (inert files remain in `/data/local/tmp`), no
+seeded weights pushed, no pooled memory. Routing: pseudo stays local,
+generation-capable requests prefer a healthy node, one pre-response
+fallback, honest 503 both-down, `cluster` attribution, badge
+Standalone/Cluster·N/pending. No real-phone proof yet.
 
 **Deliberately not enabled by default:**
 
@@ -165,7 +191,7 @@ The N4000-focused image (built by `scripts/build-n4000-image.sh`)
 carries the same tuning files and GRUB flags, installed into its
 staging tree; the standard image is unchanged.
 
-The variant removes the Xorg server, LightDM, its GTK greeter, Openbox, and the Openbox-only `python3-xdg` helper. The Rust binary is not rebuilt with different features: its Wayland and X11 support remains enabled, and the X11 keymap runtime library stays available. Debian Trixie's `cage` package depends on XWayland, so this removes the full Xorg desktop stack, not every X protocol component.
+The variant removes the Xorg server, LightDM, its GTK greeter, Openbox, and the Openbox-only `python3-xdg` helper. The GUI binary keeps its Wayland and X11 support enabled, and the X11 keymap runtime library stays available. Debian Trixie's `cage` package depends on XWayland, so this removes the full Xorg desktop stack, not every X protocol component.
 
 Configuration sources live under this directory. The package list is a variant copy of the existing appliance list with only the desktop/session choices changed. The base `config/`, both existing ISO files, and the N4000-focused build are not used as the variant's live-build workspace.
 
@@ -178,9 +204,9 @@ scripts/build-wayland-kiosk-image.sh
 scripts/verify-wayland-kiosk-image.sh stanbeyond-appliance-wayland-kiosk-amd64.hybrid.iso
 ```
 
-The builder creates a disposable isolated live-build workspace, uses the already-built app/runtime when present (otherwise it builds them), verifies the resulting image, and only then moves it to the distinct output name. It refuses to overwrite any existing output and explicitly rejects either protected ISO path. The build still requires the normal Trixie live-build prerequisites, network access to Debian package mirrors if packages are not cached, and `sudo` for live-build.
+The builder creates a disposable isolated live-build workspace, uses the already-built GUI/runner when present (otherwise it builds them — runner with `target-cpu=goldmont-plus`, VEX-scanned), verifies the resulting image, and only then moves it to the distinct output name. It refuses to overwrite any existing output and explicitly rejects either protected ISO path. The build still requires the normal Trixie live-build prerequisites, network access to Debian package mirrors if packages are not cached, and `sudo` for live-build.
 
-Static ISO verification checks BIOS/UEFI boot metadata, the default volatile and opt-in persistence entries, the kiosk startup files, required app/runtime artifacts and license notices, and the absence of the full Xorg/LightDM/Openbox desktop packages. It does not prove the image boots on a particular physical device. Any runtime boot test must be done in a separate virtual machine; do not use the N4000 laptop as a test target.
+Static ISO verification checks BIOS/UEFI boot metadata, the default volatile and opt-in persistence entries, the kiosk startup files, required GUI/runner artifacts (seedcore-lab + keimkern-scaled.ckpt, no seeded weights) and license notices, and the absence of the full Xorg/LightDM/Openbox desktop packages. It does not prove the image boots on a particular physical device. Any runtime boot test must be done in a separate virtual machine; do not use the N4000 laptop as a test target.
 
 ## Design references
 

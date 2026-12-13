@@ -1,17 +1,10 @@
 mod api;
 mod chat;
 mod cluster;
-mod context;
-mod gguf;
 mod gui;
 mod hardware;
-mod huggingface;
-mod inference;
 mod mcp;
-mod memory_estimate;
-mod model_library;
-mod model_profiles;
-mod mounted_models;
+mod runner;
 mod sd_format;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -48,10 +41,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("Usage: stanbeyond-ai-appliance [--api [PORT] | --mcp]");
             println!("Without arguments, start the graphical appliance console.");
             println!(
+                "AI inference is served by the Synthexis runner (seedcore-lab --serve, default http://127.0.0.1:8765; override with STANBEYOND_SYNTHEXIS_URL, loopback only)."
+            );
+            println!(
                 "--api starts the JSON API on 127.0.0.1:PORT (default {0}).",
                 api::DEFAULT_API_PORT
             );
             println!("--mcp starts an optional MCP server over stdio (no network listener).");
+            println!(
+                "USB cluster: a usable Android device over wired ADB runs the Synthexis runner ephemerally (adb forward tcp:18765); generation-capable models prefer a healthy node, orion-synthexis-pseudo stays local unless the local runner is down. Mock/dev node: STANBEYOND_CLUSTER_NODE_URL (loopback only, labelled mock)."
+            );
             Ok(())
         }
         Some(argument) => Err(std::io::Error::new(

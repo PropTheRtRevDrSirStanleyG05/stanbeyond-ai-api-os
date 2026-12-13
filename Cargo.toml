@@ -3,11 +3,7 @@ name = "stanbeyond-ai-appliance"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Rust-first local AI appliance dashboard prototype"
-
-[features]
-default = []
-cera-backend = ["dep:cera"]
+description = "STANBEYOND AI API OS console: hardware, SD-format gate, Synthexis runner client, and wired-ADB USB cluster manager"
 
 [dependencies]
 ash = { version = "0.38.0", default-features = false, features = ["loaded", "std"] }
@@ -15,7 +11,6 @@ eframe = { version = "0.31.1", default-features = false, features = ["default_fo
 io-uring = "0.7.11"
 libc = "0.2"
 serde_json = "1.0"
-cera = { version = "=0.7.5", optional = true, default-features = false, features = ["mmap", "parallel"] }
 tiny_http = "0.12.0"
 
 [profile.release]
@@ -25,8 +20,12 @@ codegen-units = 1
 strip = true
 
 [workspace]
-# The Android worker is a separate member so its cross-build only
-# compiles std + serde_json: building it inside the GUI package
-# would drag eframe/winit/android-activity into the Android target,
-# which does not compile there.
-members = [".", "worker"]
+# Single crate. The Synthexis runner (seedcore-lab --serve) is the AI
+# runner, reached over loopback HTTP locally or via a wired-ADB
+# forward to an ephemeral on-device runner (USB cluster). The Android
+# USB-cluster worker (synthexis-cluster-worker/) is a separate crate
+# with its own workspace, excluded here so the appliance GUI build and
+# `cargo test --workspace` never pull the Synthexis dependency tree;
+# it is built only by scripts/build-synthexis-android-worker.sh.
+members = ["."]
+exclude = ["synthexis-cluster-worker"]

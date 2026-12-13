@@ -14,22 +14,33 @@ The repository now includes [`LICENSES/README.md`](LICENSES/README.md) and the f
 
 The bundle also includes 14 canonical SPDX license texts and one SPDX exception text for identifiers declared in the crate metadata, sourced from the pinned [SPDX License List data v3.29.0](https://github.com/spdx/license-list-data/tree/v3.29.0/text). These canonical texts are supplemental references, not files claimed to have been shipped by each corresponding crate. Original Cargo license expressions are preserved in the index; `OR` choices remain choices, while `AND` expressions identify cumulative terms. To regenerate the bundle, run `cargo fetch --locked` followed by `scripts/bundle-cargo-licenses.py`.
 
-The Rust bundle covers registry packages in `Cargo.lock`, including optional and platform-specific packages; it does not assert that every listed package is linked into the default binary. It is not a complete license bundle for a built OS image and does not include Debian package copyright files, Intel firmware terms, or every build-time/toolchain component. Image-specific Debian copyright and license information remains in the image under `/usr/share/doc/<package>/copyright`; the pinned llama.cpp build stages its upstream and vendored notices as described below. The bundle is an aid to review, not a legal opinion or certification of compliance.
+The Rust bundle covers registry packages in `Cargo.lock`, including optional and platform-specific packages; it does not assert that every listed package is linked into the default binary. It is not a complete license bundle for a built OS image and does not include Debian package copyright files, Intel firmware terms, or every build-time/toolchain component. Image-specific Debian copyright and license information remains in the image under `/usr/share/doc/<package>/copyright`; the Synthexis runner stages its MIT license and build info as described below. The bundle is an aid to review, not a legal opinion or certification of compliance.
 
 ## Inference runtime
 
-The image build fetches llama.cpp v1.1.0 at the pinned commit recorded by `scripts/build-cpu-runtime.sh`. llama.cpp is MIT-licensed, and the build script stages its upstream and vendored license/notice files under `/usr/share/doc/stanbeyond-ai-appliance/llama.cpp/third-party/`. The same 14 filename matches from the pinned source tree are now bundled in [`LICENSES/llama.cpp/README.md`](LICENSES/llama.cpp/README.md); one is the `cmake/license.cmake` build helper rather than a license text, and some files may relate to source-tree components disabled in a particular build. Its build information is installed alongside those notices. Model weights are not included.
-
-The optional Cera v0.7.5 feature is not part of the default live image. Its upstream manifest declares `Apache-2.0 OR MIT`; the feature remains opt-in.
+The image's only AI runner is Synthexis KeimKern Studio's
+`seedcore-lab`, built at image-build time from pinned source
+(v0.2.0, commit `ec5df829f57489e37bff8c4e65ce71f58a6420a9`) by
+`scripts/stage-synthexis-runner.sh` with
+`-C target-cpu=goldmont-plus` (the Celeron N4000 has no AVX) and
+`--no-default-features`. Synthexis is MIT-licensed; its `LICENSE`
+and a `BUILD-INFO.txt` recording the pin, flags, and checkpoint
+sha256 are staged under
+`/usr/share/doc/stanbeyond-ai-appliance/synthexis/`. The only model
+data shipped is the KeimKern core checkpoint
+(`keimkern-scaled.ckpt`, 626279 bytes). Seeded flagship weights,
+their sources, and seeded-model licenses are held back and are not
+in the image; users seedify their own models, and the source
+model's license travels with their seed.
 
 ## Debian image components
 
 Each installed Debian package retains its own copyright and license information under `/usr/share/doc/<package>/copyright` in the image. The Wayland kiosk variant adds Debian’s `cage` and `greetd` packages; they remain under their respective package licenses and notices.
 
-Upstream/package references: [llama.cpp v1.1.0 MIT license](https://github.com/ggml-org/llama.cpp/blob/v1.1.0/LICENSE), [Cera v0.7.5 manifest](https://github.com/hyeons-lab/cera/blob/v0.7.5/Cargo.toml), [Debian Cage](https://packages.debian.org/trixie/amd64/cage), [Debian greetd](https://packages.debian.org/trixie/greetd), and [Debian Intel graphics firmware](https://packages.debian.org/trixie/firmware-intel-graphics). For the exact package license texts shipped in a particular image, use the corresponding package copyright files inside that image.
+Upstream/package references: [Cera v0.7.5 manifest](https://github.com/hyeons-lab/cera/blob/v0.7.5/Cargo.toml), [Debian Cage](https://packages.debian.org/trixie/amd64/cage), [Debian greetd](https://packages.debian.org/trixie/greetd), and [Debian Intel graphics firmware](https://packages.debian.org/trixie/firmware-intel-graphics). For the exact package license texts shipped in a particular image, use the corresponding package copyright files inside that image.
 
 The standard and Wayland images include `firmware-intel-graphics` from Debian’s `non-free-firmware` archive. This Intel firmware is **not project-authored MIT code and should not be described as open-source software under the project license**. Its package copyright file and redistribution terms are included in the image. The N4000-focused image may use a different firmware selection; check its package manifest and included notices.
 
 ## Scope
 
-No GGUF, Safetensors, or other model-weight files are bundled. This notice is an inventory and disclosure, not a legal opinion or certification. The full image is a Debian-based collection of components with separate licenses; only the project-authored code is offered under this repository’s MIT license.
+No GGUF, Safetensors, seeded-expert, or other third-party model-weight files are bundled; the only model data is the KeimKern core checkpoint above. This notice is an inventory and disclosure, not a legal opinion or certification. The full image is a Debian-based collection of components with separate licenses; only the project-authored code is offered under this repository’s MIT license.

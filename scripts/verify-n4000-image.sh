@@ -8,6 +8,9 @@ fi
 iso="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
+# Includes the Synthexis runner + Android cluster worker checks
+# (seedcore-lab + core checkpoint + loopback service + aarch64
+# worker + adb/udev present; llama/seeded files absent).
 bash "$repo_root/scripts/verify-live-image.sh" "$iso"
 
 tmpdir="$(mktemp -d)"
@@ -130,6 +133,9 @@ for expected in \
     etc/sysctl.d/99-n4000.conf \
     etc/udev/rules.d/99-stanbeyond-sd-swap.rules \
     etc/udev/rules.d/99-stanbeyond-usb-models.rules \
+    etc/udev/rules.d/99-stanbeyond-adb-detection.rules \
+    usr/share/stanbeyond/synthexis-cluster/seedcore-lab-android \
+    usr/bin/adb \
     usr/local/bin/stanbeyond-n4000-tune \
     usr/local/bin/stanbeyond-tiered-swap \
     usr/local/bin/stanbeyond-usb-mount \
@@ -149,6 +155,15 @@ if ! awk '
     END { exit !found }
 ' "$tmpdir/dpkg-status"; then
     echo "Required package is not installed in the image: zram-tools" >&2
+    exit 1
+fi
+if ! awk '
+    /^Package: android-sdk-platform-tools$/ { package = 1; next }
+    /^Package: / { package = 0 }
+    package && /^Status: install ok installed$/ { found = 1 }
+    END { exit !found }
+' "$tmpdir/dpkg-status"; then
+    echo "Required package is not installed in the image: android-sdk-platform-tools (adb for wired USB clustering)" >&2
     exit 1
 fi
 if ! awk '
@@ -179,4 +194,5 @@ grep -Fq 'PRIORITY=100' "$tmpdir/zramswap-default"
 
 printf 'N4000 firmware verification passed: AMD/NVIDIA, targeted server/network, tuner, and telephony assets are absent; Intel, Wi-Fi, and audio support remains.\n'
 printf 'N4000 tuning verified: performance governor + 650MHz iGPU lock, sysctl swappiness 20 / page-cluster 0, GRUB flags transparent_hugepage=always i915.enable_guc=2 mitigations=off, ZRAM zstd 2GB priority 100, tiered eMMC (50) / microSD (10) swap, read-only USB model mounts at /mnt/usb_models. Unmeasured on the N4000.\n'
+printf 'Synthexis runner + Android USB-cluster worker verified via verify-live-image.sh (pinned v0.2.0, goldmont-plus/no-AVX, aarch64 worker, wired ADB only).\n'
 printf 'This is static image verification only; the N4000 laptop was not tested.\n'

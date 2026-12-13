@@ -1,5 +1,13 @@
 # Cargo dependency license metadata inventory
 
+> Scope note (2026-12-13): this inventory covers the OS/kiosk GUI's
+> Cargo dependencies. The AI runner is Synthexis KeimKern Studio
+> (`seedcore-lab`, MIT, project notices only — seeded-model licenses
+> are held back and never shipped); its dependency notices live in
+> the Synthexis repo and must be staged with the runner binary.
+> Regenerate this inventory when the GUI's Cargo.lock changes.
+
+
 Generated 2026-11-30 from the locked Cargo package metadata by `scripts/generate-dependency-license-inventory.py`. The script invokes `cargo metadata --format-version=1 --locked`; it does not rewrite `Cargo.lock`.
 
 The inventory contains 326 external packages: 326 registry packages and 0 Git-sourced packages. Optional-feature dependencies may appear even when they are not linked into the default binary.

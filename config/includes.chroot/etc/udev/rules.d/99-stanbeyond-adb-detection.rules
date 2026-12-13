@@ -1,0 +1,9 @@
+# STANBEYOND USB/ADB cluster + detection (2026-12-13).
+# Tag the ADB interface uaccess so the kiosk user can open it for
+# `adb devices -l` detection and for wired USB clustering: pushing
+# the Synthexis worker (/usr/share/stanbeyond/synthexis-cluster/
+# seedcore-lab-android) ephemerally to /data/local/tmp/ on the
+# device and reaching it through `adb forward tcp:18765`.
+# Wired only, never Wi-Fi. No service is started by this rule;
+# detection/clustering can never fail the boot.
+ACTION=="add|remove", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_interface", ATTR{bInterfaceClass}=="ff", ATTR{bInterfaceSubClass}=="42", ATTR{bInterfaceProtocol}=="01", TAG+="uaccess"

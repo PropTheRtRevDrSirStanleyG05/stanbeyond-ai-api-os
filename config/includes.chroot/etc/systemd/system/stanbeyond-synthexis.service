@@ -1,0 +1,47 @@
+# Synthexis KeimKern runner: the image's only AI runtime.
+# Headless seedcore-lab serving the Orion-Synthexis API (pseudo-AI
+# tiers first, KeimKern core on escalation) on loopback only.
+# The kiosk GUI does NOT depend on this unit: greetd/Cage boot and
+# the GUI starts whether or not the runner is up; the GUI talks to
+# 127.0.0.1:8765 when it is. Nothing here is ordered before greetd.
+# Canonical copies: config/includes.chroot/etc/systemd/system/ and
+# variants/wayland-kiosk/files/etc/systemd/system/ — keep identical.
+[Unit]
+Description=Synthexis KeimKern AI runner (seedcore-lab, loopback API)
+Documentation=file:///usr/share/doc/stanbeyond-ai-appliance/synthexis/BUILD-INFO.txt
+After=network.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=stanbeyond-synthexis
+Group=stanbeyond-synthexis
+# Library holds user-seeded experts only (seeded flagship weights are
+# held back and never ship). StateDirectory lives on the live overlay:
+# volatile by default, persistent when booted with the opt-in
+# STANBEYOND_DATA persistence entry.
+StateDirectory=stanbeyond/synthexis
+StateDirectoryMode=0750
+WorkingDirectory=/var/lib/stanbeyond/synthexis
+ExecStartPre=/bin/mkdir -p /var/lib/stanbeyond/synthexis/library
+ExecStart=/usr/local/bin/seedcore-lab --serve 127.0.0.1:8765 --checkpoint /usr/share/stanbeyond/synthexis/keimkern-scaled.ckpt --library /var/lib/stanbeyond/synthexis/library
+Environment=KEIMKERN_LIBRARY_DIR=/var/lib/stanbeyond/synthexis/library
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+LockPersonality=yes
+RestrictSUIDSGID=yes
+
+[Install]
+WantedBy=multi-user.target

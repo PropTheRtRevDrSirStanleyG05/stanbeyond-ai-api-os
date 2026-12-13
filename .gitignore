@@ -1,20 +1,18 @@
 /target/
 /binary/
-# Locally downloaded smoke-test model weights (never committed; re-fetch
-# from the documented upstream repo — see docs/PILLAR_SMOKE_RESULTS.md).
-/models/
+# Staged Synthexis runner + core checkpoint (never committed; rebuilt
+# by scripts/stage-synthexis-runner.sh from pinned source).
+/local/
 /chroot/
 /cache/
 /build/
 /.build/
-/local/
 /binary.hybrid.iso
 /*.hybrid.iso
 /config/includes.chroot/usr/local/bin/stanbeyond-ai-appliance
-/config/includes.chroot/usr/local/bin/llama-cli
-/config/includes.chroot/usr/local/bin/llama-cli-sse42
-/config/includes.chroot/usr/local/bin/llama-cli-goldmont
-/config/includes.chroot/usr/local/bin/llama-cli-vulkan
-/config/includes.chroot/usr/share/doc/stanbeyond-ai-appliance/llama.cpp/
 *.swp
 .DS_Store
+/config/includes.chroot/usr/local/bin/seedcore-lab
+/config/includes.chroot/usr/share/stanbeyond/synthexis/
+/config/includes.chroot/usr/share/doc/stanbeyond-ai-appliance/synthexis/
+/config/includes.chroot/usr/share/stanbeyond/synthexis-cluster/

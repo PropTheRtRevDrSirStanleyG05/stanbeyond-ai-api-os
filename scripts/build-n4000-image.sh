@@ -43,7 +43,7 @@ trap cleanup EXIT
 # Copy only reproducible build inputs and reusable compiler/package archives.
 # The permission-restricted bootstrap cache, verified ISO, extracted chroot,
 # binary output tree, debug Rust tree, and path-bound CMake outputs are omitted.
-for item in Cargo.toml Cargo.lock LICENSE auto config docs scripts src local; do
+for item in Cargo.toml Cargo.lock LICENSE auto config docs scripts src local synthexis-cluster-worker; do
     if [[ -e "$repo_root/$item" ]]; then
         cp -a -- "$repo_root/$item" "$build_dir/"
     fi
@@ -64,29 +64,46 @@ done
 sudo chown -R "$(id -u):$(id -g)" "$build_dir"
 chmod -R u+rwX "$build_dir/auto" "$build_dir/cache" "$build_dir/config" "$build_dir/docs" "$build_dir/scripts" "$build_dir/src" "$build_dir/target" 2>/dev/null || true
 
-# Reuse the already-verified pinned runtime binaries and notices from the source
-# image. Only the isolated build script is patched; the project's generic build
-# procedure remains unchanged.
-python3 - "$build_dir/scripts/build-live-image.sh" <<'PY'
-from pathlib import Path
-import sys
-path = Path(sys.argv[1])
-text = path.read_text()
-old = "scripts/build-cpu-runtime.sh\n"
-new = '''# N4000 derivative: reuse the already-verified pinned runtime in includes.chroot.
-for runtime_binary in "$runtime" "$repo_root/config/includes.chroot/usr/local/bin/llama-cli-sse42" "$repo_root/config/includes.chroot/usr/local/bin/llama-cli-goldmont" "$repo_root/config/includes.chroot/usr/local/bin/llama-cli-vulkan"; do
-    if [[ ! -x "$runtime_binary" ]]; then
-        echo "Missing verified CPU runtime binary: $runtime_binary" >&2
+# The isolated tree has no sibling Synthexis checkout, but local/ is
+# copied above, so scripts/stage-synthexis-runner.sh takes its reuse
+# path: it re-validates the pin-verified staged seedcore-lab (ELF,
+# no-AVX) and checkpoint (sha256) from local/synthexis/ instead of
+# rebuilding, and scripts/stage-synthexis-cluster-worker.sh likewise
+# reuses the pin-verified Android cluster worker from
+# local/synthexis-cluster/ (aarch64 ELF + checkpoint sha256). Fail
+# here, before live-build, if that staged runner or worker is absent
+# or off-pin, with instructions to stage it in the main checkout
+# first. Only this preflight is added; the generic build procedure
+# in the isolated tree is otherwise unchanged.
+# (STANBEYOND_SKIP_CLUSTER_WORKER=1 skips the worker preflight too,
+# matching the staging opt-out; verifiers then fail by design.)
+for staged in \
+    "$build_dir/local/synthexis/seedcore-lab" \
+    "$build_dir/local/synthexis/keimkern-scaled.ckpt" \
+    "$build_dir/local/synthexis/BUILD-INFO.txt" \
+    "$build_dir/local/synthexis/LICENSE"; do
+    if [[ ! -f "$staged" ]]; then
+        echo "Missing staged Synthexis runner file: $staged" >&2
+        echo "Stage it in the main checkout first: scripts/stage-synthexis-runner.sh" >&2
         exit 1
     fi
 done
-runtime_info="$repo_root/config/includes.chroot/usr/share/doc/stanbeyond-ai-appliance/llama.cpp/BUILD-INFO.txt"
-grep -Fq 'Pinned commit: 171527522610996f5f0acf12334e185156ca8f44' "$runtime_info"
-'''
-if text.count(old) != 1:
-    raise SystemExit(f"Expected exactly one runtime-build invocation in {path}")
-path.write_text(text.replace(old, new, 1))
-PY
+grep -Fq 'Pinned commit: ec5df829f57489e37bff8c4e65ce71f58a6420a9' \
+    "$build_dir/local/synthexis/BUILD-INFO.txt"
+if [[ "${STANBEYOND_SKIP_CLUSTER_WORKER:-0}" != "1" ]]; then
+    for staged in \
+        "$build_dir/local/synthexis-cluster/seedcore-lab-android" \
+        "$build_dir/local/synthexis-cluster/BUILD-INFO.txt" \
+        "$build_dir/local/synthexis-cluster/LICENSE"; do
+        if [[ ! -f "$staged" ]]; then
+            echo "Missing staged Synthexis cluster worker file: $staged" >&2
+            echo "Stage it in the main checkout first: scripts/build-synthexis-android-worker.sh" >&2
+            exit 1
+        fi
+    done
+    grep -Fq 'Pinned commit: ec5df829f57489e37bff8c4e65ce71f58a6420a9' \
+        "$build_dir/local/synthexis-cluster/BUILD-INFO.txt"
+fi
 
 # Give the derivative an unambiguous volume/application label. The filename is
 # assigned by this wrapper after live-build finishes in the staging tree.
@@ -128,7 +145,8 @@ for tuned in \
     etc/systemd/system/stanbeyond-sd-swap.service \
     etc/systemd/system/stanbeyond-usb-mount@.service \
     etc/udev/rules.d/99-stanbeyond-sd-swap.rules \
-    etc/udev/rules.d/99-stanbeyond-usb-models.rules; do
+    etc/udev/rules.d/99-stanbeyond-usb-models.rules \
+    etc/udev/rules.d/99-stanbeyond-adb-detection.rules; do
     install -D -m 0644 \
         "$repo_root/variants/wayland-kiosk/files/$tuned" \
         "$build_dir/config/includes.chroot/$tuned"

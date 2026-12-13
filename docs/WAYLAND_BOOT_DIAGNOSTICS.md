@@ -119,3 +119,30 @@ The three files that matter most, in order, are `kiosk.log`,
 None of this is a claim that the image boots on the N4000: that is only
 established by booting the rebuilt image on the laptop and seeing the
 GUI, using the steps above if it still hangs.
+
+## Runner health (Synthexis, 127.0.0.1:8765)
+
+Once the GUI is up — or from the tty2 `appliance` login if chat looks
+dead while the GUI works — check the AI runner separately from the
+session. The runner is Synthexis `seedcore-lab`, loopback only:
+
+```sh
+curl -s http://127.0.0.1:8765/health
+curl -s http://127.0.0.1:8765/v1/models
+curl -s -X POST http://127.0.0.1:8765/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"orion-synthexis","messages":[{"role":"user","content":"15% of 200"}]}'
+```
+
+What each answer means:
+
+- `/health` answers with status/checkpoint — runner is up; a chat
+  reply should carry tier attribution (which pseudo-AI tier answered,
+  or escalation to the KeimKern core).
+- Connection refused — the runner process is not running or crashed;
+  the GUI must surface this, not answer locally. Check the runner
+  unit's journal (`journalctl -b --no-pager | grep -i seedcore`) and
+  whether `keimkern-scaled.ckpt` is present where the unit expects it.
+- `/health` answers but chat hangs — capture the exact request and
+  the runner journal lines; do not expose the port to debug it. The
+  bind stays `127.0.0.1` only, always.

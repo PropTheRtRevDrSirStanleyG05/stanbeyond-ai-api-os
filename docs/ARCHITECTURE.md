@@ -1,67 +1,145 @@
-# Initial architecture
+# Architecture — OS + hardware here, AI in Synthexis
 
-## Product shape
+Decision (Stanley, 2026-12-13): **synthexis-keimkern-studio is THE AI
+runner for STANBEYOND AI API OS.** This repo's scope is only the OS
+and hardware optimizations. Anything that thinks lives in Synthexis;
+anything that boots, displays, swaps, or tunes the N4000 lives here.
 
-Build an appliance-style Linux userspace first, not a new kernel or a bare-metal operating system. The target remains a Celeron N4000-class device with 4 GB RAM and Intel UHD 600 graphics, but development and tests in this repository run on arbitrary Linux hosts. The image uses Debian's existing kernel and starts a Rust application in a graphical session.
+## Shape
 
-The dedicated GUI is a hard product requirement. The native window is built with Rust `eframe`/`egui` and remains usable without a browser or terminal. It uses the host's normal X11/Wayland window system. Direct DRM/KMS rendering is a separate experiment, not an assumption about RAM use or display/input support.
+```
+HP Stream (Celeron N4000, UHD 600, 4 GB RAM)
+└─ Debian 13 live image (volatile default, opt-in persistence)
+   ├─ greetd (tty1) → Cage (Wayland kiosk) → kiosk GUI (appliance user)
+   ├─ seedcore-lab --serve 127.0.0.1:8765
+   │    --checkpoint keimkern-scaled.ckpt        [Synthexis runner]
+   ├─ n4000-tune.service        governor + UHD 600 @ 650 MHz
+   ├─ ZRAM zstd 2 GB (prio 100) → eMMC overflow (50) → microSD raw-block (10)
+   └─ USB clustering: phone node = seedcore-lab on device loopback
+        127.0.0.1:8765 via ADB push + adb forward tcp:18765
+        (wired only; see USB_CLUSTERING.md)
+```
 
-## Current vertical slice
+The GUI is a client of the runner over loopback HTTP. It holds no
+inference code of its own: chat, model listing, and health all come
+from `127.0.0.1:8765`. If the runner is down, the GUI must say so
+(runner-health check, `GET /health`) rather than answering locally.
 
-1. `hardware` reads Linux CPU/memory/cache facts, detects runtime ISA features, enumerates Vulkan devices/compute queues/extensions, reads available block-device, thermal-zone and power-supply attributes, and tests whether the kernel permits creation of a tiny `io_uring` queue. It submits no compute or storage operations.
-2. `gguf` validates the fixed-size GGUF header and scans bounded metadata for the model name, architecture, training context length, embedding/layer/head counts, and selected declared format codes. A separate bounded pass scans tensor names, dimensions, type IDs, and offsets to count GGML tensor types; it seeks past tensor payloads and does not read weights. It skips unrelated metadata without loading tokenizer contents; inspection may also issue one aligned, read-only 4 KiB `O_DIRECT` read against the selected file.
-3. `model_library` lists direct `.gguf` files under the user's XDG data directory and reads already-mounted user-media volumes without modifying them. Mounted files, dropped files, and entered paths are inspected and used at their existing paths; existing local files are never copied into the app library. Deletion is confirmed in the GUI and confined to regular `.gguf` files that are direct children of the app-managed library. Public Hugging Face weights are saved only after an explicit user action, a successful free-space check, and a user-chosen existing destination folder; the download is not duplicated into the app library. In the live image the app library is normally under `/home/appliance`, which remains ephemeral unless the opt-in persistent-home entry and volume are used.
-4. `inference` keeps llama.cpp as the default and fallback CPU backend. The opt-in `cera-backend` Cargo feature adds a Cera v0.7.5 in-process adapter with only `mmap` and `parallel` features enabled and default features disabled. A metadata-only architecture/tensor-ID preflight routes only the explicitly enabled subset to Cera; unsupported or incomplete metadata goes to llama.cpp. Recoverable Cera setup/load errors fall back before any text is emitted; a failure after partial streaming is reported instead of duplicating output. The existing llama.cpp path honors `STANBEYOND_LLAMA_CLI`, otherwise selects a Goldmont Plus sibling, then an SSE4.2 sibling, only when runtime CPU detection supports it, and falls back to generic `llama-cli` in other cases. Every llama.cpp invocation requests the asymmetric `iq4_nl` K / `q4_0` V cache pair by default (with a `q4_0`/`q4_0` safe fallback the user can select) and enables context shifting with one leading token retained; the pinned runtime may disable shifting for model contexts that do not support it. Cera remains automatically routed by its metadata gate, but Cera 0.7.5 has no Q4 mode, so the adapter requests F16 with `n_keep=1` to preserve shift capability where supported. These are best-effort backend requests, not universal guarantees. Both paths stream assistant text into the GUI. The prompt is passed through an owner-only temporary file, not a process argument; a bounded stdout parser suppresses llama.cpp startup text and the exact echoed-prompt boundary before forwarding chunks, and filters the CLI exit footer. Stop is cooperative for Cera generation and terminates the llama.cpp child process; model loading itself is not guaranteed to be interruptible. The GUI passes completed prior turns to either backend as a bounded plain-text transcript in the current user prompt; each backend invocation still starts a fresh run, without native multi-message history or persistent KV state.
-5. The ISO builder fetches the pinned llama.cpp v1.1.0 source commit and always packages a generic x86-64/SSE2 CPU fallback with OpenMP. On x86-64 it also compiles an SSE4.2-only sibling with AVX-family flags disabled; runtime detection gates selection. GPU backends remain disabled. The image includes available source-tree license/notice files and C++/OpenMP runtime libraries; no model weights are in the ISO. The optional Cera Cargo feature is not included in the default appliance image. These feature selections are not measured speedup claims.
-6. Tests cover malformed, truncated, and valid GGUF metadata and tensor descriptors, Cera architecture/type-ID gate behavior, probe-status distinctions, request validation, private prompt-file handling, streamed stdout framing and prompt suppression, early chunk delivery using a delayed fake CLI, direct mounted-file selection with no library duplicate, confined deletion, public-download preflight, and quantization metadata. Chat tests also cover unchanged first-turn prompts, transcript formatting, recent-turn truncation, and the in-memory history cap. A Sandbox generation smoke test validates only the specific model/runtime/host combination used for that test.
+## Runner interface (owned by Synthexis)
 
-## Local inference API
+- Bind: `127.0.0.1:8765` only. Loopback-only is a hard rule for the
+  image: no LAN bind, no token-based remote mode, no tunnel, no
+  reverse proxy. (Synthexis can bind LAN with a bearer token on other
+  setups; the appliance does not use that mode.)
+- `GET /health` — status, checkpoint, learned bytes, state
+  bytes/agent.
+- `GET /v1/models` — includes `orion-synthexis` (default) and
+  `orion-synthexis-pseudo` (never generates), plus KeimKern role ids.
+- `POST /v1/chat/completions` — OpenAI chat shape; `"stream": true`
+  for SSE chunks ending `data: [DONE]`. Sampling fields honored:
+  `temperature`, `top_p`, `max_tokens` / `max_completion_tokens`,
+  `stop`, `seed`.
+- **Tier attribution on every answer:** pseudo-AI tiers (cache,
+  rules, symbolic, conversational, tool routing, extractive
+  summaries) answer first, exact where they answer and declining
+  honestly outside coverage; only open-ended work escalates to the
+  KeimKern core. Responses carry the tier/mechanism/confidence and
+  expert-wake count, and the GUI surfaces them — an answer without
+  attribution is a bug, not a style choice.
+- Checkpoint `keimkern-scaled.ckpt`: scaled KeimKern core (hidden
+  192, vocab 2048, basis_k 3, rank 12; 582,436 B learned payload,
+  122,944 B state/agent, measured in the Synthexis repo on its build
+  host). BPE token-level; the full Chimera recurrence stack
+  (State Matrix / LIV / TTT-E2E Hidden State / SuLoRA / ROSA /
+  Gated DeltaNet) is Synthexis-internal and documented there.
+- Seeded experts: held back. No seeded weights, sources, or
+  seeded-model licenses ship in the image. A user who seedifies
+  their own model (source license travels with the seed) can add it
+  to the runner's library; inactive experts cost no RAM/VRAM and
+  active parameters are capped (1–2B) by Synthexis policy,
+  single-best first, blend only on demonstrated need.
 
-Passing `--api [PORT]` starts a separate API process mode; the default remains the GUI. The server binds only to IPv4 loopback (`127.0.0.1`), with no authentication and no configurable external bind address. It exposes `GET /health`, `GET /v1/models` for direct files in the app-managed library, `GET /v1/mounted-models` for bounded mounted-drive discovery, `GET /v1/capabilities` for fresh read-only host observations, `POST /v1/inspect` for bounded metadata-only inspection of an explicit local GGUF path, `POST /v1/completions`, and a text-only OpenAI-compatible `POST /v1/chat/completions`. The capabilities response reuses the GUI's CPU, memory, DRM/Vulkan, storage, thermal, power, and `io_uring` probes; it describes only the host running the API and does not load weights, submit compute or I/O workloads, benchmark performance, or establish N4000/target-device compatibility. Unknown probe results remain unknown. The inspection response shares the MCP inspector, omits the supplied filesystem path, reads only bounded metadata and tensor descriptors, and does not load weights. Both generation routes share admission control and allow one generation at a time. The chat route accepts string message content, converts roles into a bounded plain-text transcript, supports one choice, and returns `chat.completion` JSON or `chat.completion.chunk` SSE with OpenAI finish reasons. Tool calling, multimodal message parts, model-native chat templating, and multiple choices are not implemented. Both generation routes require an explicit local GGUF path, so mounted files can be used in place without copying. The server inspects bounded metadata and tensor descriptors before passing requests through the same llama.cpp-default/Cera-opt-in inference router. JSON bodies and formatted prompts are capped, the 1 MiB generated-output limit is inherited, and no conversation state is retained. The API is a local integration surface rather than a complete implementation of the OpenAI platform.
+Live receipts for this interface, built the way the image builds it:
+[`SYNTHEXIS_RUNNER_SMOKE.md`](SYNTHEXIS_RUNNER_SMOKE.md).
 
-On `/v1/chat/completions`, `response_format` accepts `text`, `json_object`, or strict `json_schema` with an object schema up to 8 KiB; `strict:false`, non-object schemas, and this field on `/v1/completions` are rejected. `json_object` constrains output to a JSON object. For JSON Schema, the default llama.cpp path writes the schema to a mode-0600 temporary file, removes it after the run, and invokes the pinned CLI's `--json-schema-file` converter. This is the converter's supported schema subset, not a guarantee of full JSON Schema support; unsupported schema constructs may fail at runtime. Buffered results are checked for valid JSON (and object root for `json_object`), while streamed output can be incomplete at a token or output limit. Cera 0.7.5 has no equivalent constrained-output interface: when its automatic metadata gate selects Cera, the API returns an explicit error before generation rather than silently dropping the constraint. Models routed to llama.cpp remain eligible. See the [pinned llama.cpp CLI options](https://github.com/ggml-org/llama.cpp/blob/v1.1.0/tools/cli/README.md#usage) for the upstream flag.
+## OS layer (owned here)
 
-Passing `--mcp` starts a separate MCP server over newline-delimited JSON-RPC on stdin/stdout; it opens no socket and emits no non-protocol text to stdout. The normal launch remains the GUI, and `--api` and `--mcp` are separate process modes. MCP initialization negotiates protocol version `2025-06-18` (also accepts `2024-11-05`) and advertises the tools capability. `tools/list` exposes `list_local_models` for the app-managed library, `list_mounted_models` for bounded mounted-drive discovery, `inspect_local_model` for bounded read-only GGUF header/selected metadata/tensor-type inspection at an explicit existing path, `complete_local_model` for a single completion, and `get_host_capabilities` for a fresh host snapshot using the same serializer and read-only probes as `GET /v1/capabilities`. This snapshot reports observations only; it is not a performance benchmark or a model/runtime compatibility result, and unknown probe values remain unknown. Inspection does not read tensor weights, return a backend compatibility decision, or establish memory fit, quality, or speed. The MCP completion calls the shared request validation and generation implementation as the HTTP API, preserving prompt, token, context, sampling, and output bounds plus llama.cpp default/fallback and opt-in Cera routing. It optionally accepts `response_format` values `text`, `json_object`, or strict `json_schema` with an object schema capped at 8 KiB; buffered structured output is checked for valid JSON (and an object root for `json_object`), but is not validated against the full supplied JSON Schema. llama.cpp uses its JSON-schema converter subset, and when automatic metadata routing selects Cera 0.7.5, constrained output is rejected before generation rather than silently ignored. MCP input frames are capped at 64 KiB. The server does not download, copy, delete, or retain models or conversation state. There is no streaming, cancellation tool, resources, or prompts support. Because an MCP client can inspect and request inference against local files accessible to the user, register only a trusted local client.
+- Debian 13 (trixie) amd64 hybrid live image, BIOS/UEFI entries,
+  distribution kernel — an appliance userspace, not a custom kernel,
+  installer, or direct DRM/KMS app. Volatile default; opt-in
+  persistence retains only `/home/appliance`
+  ([`BOOT_IMAGE.md`](BOOT_IMAGE.md)).
+- Wayland kiosk: greetd on tty1 starts the GUI through Cage as the
+  unprivileged `appliance` user; fallback is agreety as `_greetd`.
+  Boot fix (2026-12-04): `_greetd` fallback user (the old name did
+  not exist on Debian), greetd ordered after `systemd-logind` and
+  D-Bus, `render`+`input` groups via
+  `live-config.user-default-groups`, explicit `seatd` /
+  `libpam-systemd` / `libwayland-egl1`, launcher guarantees
+  `XDG_RUNTIME_DIR`, checks `/dev/dri/card0` and the GUI binary, and
+  logs to `~/stanbeyond-kiosk.log`. On-laptop checklist:
+  [`WAYLAND_BOOT_DIAGNOSTICS.md`](WAYLAND_BOOT_DIAGNOSTICS.md).
+- Runner supervision is an OS responsibility: start `seedcore-lab`
+  on loopback before/with the GUI, restart on crash, and expose
+  `/health` failure in the GUI. The runner must never be reachable
+  off-box.
 
-## Cera prototype boundaries
+## Hardware layer (owned here)
 
-Cera v0.7.5 is selected instead of `mistral.rs` to honor the no-Candle requirement: Cera's crate manifest does not depend on Candle, while `mistral.rs` does. The Cera dependency is optional, pinned to 0.7.5, configured with `default-features = false`, and enables only `mmap` and `parallel`. Its published license is `Apache-2.0 OR MIT`; review the upstream notices when redistributing a build. Cera's own CLI documentation describes the project as an experimental learning project rather than production-ready, so this integration is a capability-gated prototype, not a replacement for the stable fallback. See the [Cera v0.7.5 crate manifest](https://github.com/hyeons-lab/cera/blob/v0.7.5/cera/Cargo.toml), [release](https://github.com/hyeons-lab/cera/releases/tag/v0.7.5), and [CLI project note](https://github.com/hyeons-lab/cera/blob/v0.7.5/cera-cli/README.md).
+Target: Celeron N4000 (Goldmont Plus), UHD Graphics 600, 4 GB RAM
+shared with Linux, graphics, and the runner.
 
-Cera auto-configures its CPU thread pool; the GUI thread slider directly controls llama.cpp only. Cera does not expose the app's presence-penalty setting equivalently, so that field is intentionally not remapped as a repetition penalty. Each backend invocation remains a fresh single-turn run. The GUI provides bounded, memory-only multi-turn text continuity by embedding prior completed dialogue in the next user prompt; it is not native multi-message template handling, a persistent runtime/KV session, or disk persistence. Multimodal paths remain unimplemented.
+- **No AVX.** Goldmont Plus tops out at SSE4.2/AES/SHA. Everything
+  shipped for this CPU is built without AVX-family instructions; the
+  runner build uses `RUSTFLAGS="-C target-cpu=goldmont-plus"` and is
+  VEX-scanned (smoke doc). Silicon caches are never counted as RAM.
+- Tuning (best-effort, never fails boot, unmeasured on the N4000):
+  performance governor; UHD 600 locked to 650 MHz; kernel cmdline
+  `transparent_hugepage=always i915.enable_guc=2 mitigations=off`
+  (`i915.enable_rc6=0` deliberately not a default — idle power);
+  `vm.swappiness=20`, `vm.page-cluster=0`; RAPL limits not raised by
+  default (6 W fanless part), opt-in only.
+- Swap tiers: ZRAM zstd 2 GB priority 100 → eMMC overflow partition
+  50 → dedicated microSD raw-block swap 10. The tiered-swap helper
+  only activates devices already carrying a swap signature and never
+  formats; absent devices are logged and skipped, exit 0.
+- Safe microSD format: removable MMC whole disk only
+  (`/dev/mmcblkN`, N ≥ 1), never internal eMMC (`mmcblk0`), never
+  USB/NVMe, never a partition/mounted/partitioned card; two-step
+  confirm in the GUI; privileged helper re-checks the gate,
+  `wipefs -a` + `mkswap` (raw block, no filesystem), verifies
+  `blkid TYPE=swap`, fail closed. Detail in
+  [`../variants/wayland-kiosk/README.md`](../variants/wayland-kiosk/README.md).
+- USB clustering (design contract 2026-12-13,
+  [`USB_CLUSTERING.md`](USB_CLUSTERING.md)): an Android phone on a USB
+  data cable becomes a second full Synthexis runner node — ADB
+  zero-install ephemeral push to
+  `/data/local/tmp/stanbeyond-synthexis/{seedcore-lab,keimkern-scaled.ckpt,library/}`,
+  device loopback `127.0.0.1:8765`, `adb forward tcp:18765`, laptop
+  node URL `http://127.0.0.1:18765`. Wired only (Wi-Fi overruled), no
+  installed app, process dies on unplug (inert files remain in
+  `/data/local/tmp`), no seeded weights pushed. The appliance API
+  (`127.0.0.1:7870`) routes: `orion-synthexis-pseudo` stays local
+  unless local is down; other chat/completions prefer a healthy
+  node, one local fallback on pre-response failure, no duplicated
+  output, honest 503 when both are down; `cluster:{routed_to,
+  node_serial, node_label, fallback, reason}` attribution beside the
+  runner's `orion_synthexis` tier block; `GET /v1/cluster`; badge
+  Standalone/Cluster·N/pending with deferred switch (routing
+  snapshot at request start). Mock mode
+  `STANBEYOND_CLUSTER_NODE_URL` (loopback only, labelled mock) +
+  `smoke/cluster-mock-peer.sh` prove routing logic on one host; no
+  real-phone proof or speed claim yet. Detection (udev `ff/42/01`,
+  `adb devices -l`) is step 1 of the node lifecycle, no longer the
+  whole scope — `USB_ADB_DETECTION.md` is superseded.
 
-An exact descriptor histogram passing the Cera gate proves only that the inspected file declares an enabled architecture and tensor IDs known to the adapter. It does not validate tensor dimensions/layouts, tokenizer/chat template, model graph, quantization kernels, load success, memory fit, output quality, or speed. Cera load errors may trigger llama.cpp fallback, but this cannot make a checkpoint compatible with the pinned llama.cpp runtime.
+## Boundaries
 
-## General boundaries and interfaces
-
-The initial file-size-versus-available-RAM comparison is intentionally conservative and incomplete: it does not account for quantization internals, runtime allocations, GPU allocations, memory-mapped pages, context/KV cache, or model-specific execution requirements. GGUF metadata is self-declared and can be missing or misleading; it does not prove that an inference backend supports that architecture or that the file fits or runs well.
-
-Vulkan, CUDA-on-a-remote-worker, and alternative in-process runtimes remain separate capability-gated paths. A detected render node does not establish that an inference kernel exists or that it will be faster. Backend choice and benchmark data must be reported independently.
-
-Storage is initially treated as model-file storage only. Disk-backed KV state, paging, direct I/O, and layer streaming are separate, opt-in experiments. They must be measured against ordinary RAM-resident and mmap baselines before becoming an automatic policy.
-
-Workers, if added, will be independent inference services with explicit model/runtime ownership. Their RAM is not exposed as local addressable memory. Worker failures must not corrupt a local conversation or imply that the appliance has a larger single-process memory pool.
-
-No privileged tuning is performed by the UI. A later appliance image may offer clearly documented opt-in controls, but baseline operation should retain kernel mitigations and normal thermal/power protections.
-
-## MCP stdio progress and cancellation
-
-`complete_local_model` runs on a worker while the stdio reader remains available for JSON-RPC notifications. When the request includes `_meta.progressToken`, progress notifications report cumulative output bytes without claiming token counts or a completion total. `notifications/cancelled` is matched to the active request ID, signals the shared backend Stop path, and returns the MCP cancellation error after the generation worker stops. MCP still admits one generation at a time, buffers completion text until the final result, and uses the same prompt/output limits, structured-output checks, backend routing, and best-effort cache/context policy as the local API. The stdio mode continues to open no network listener.
-
-## Capability-gated roadmap
-
-Proposal ideas are retained in `ROADMAP.md`, including kernel/display tuning, memory/storage tiers, CPU/GPU execution, model-specific optimizations, reasoning experiments, and remote workers. An absent or unknown probe disables only the corresponding execution path on that host; it does not delete the feature. Each path still needs a compatible model/runtime and controlled baseline benchmark. In particular, a Vulkan device, compute queue, or extension listing does not prove that a model kernel exists or will be faster.
-
-## Per-request cache/context policy status
-
-Every successful buffered API completion includes a top-level `cache_context_policy` object; streaming responses include the same object on the terminal completion chunk, while intermediate text chunks retain their existing OpenAI-compatible shape. The object records the requested Q4 K/V cache, rolling-context intent, one retained prefix token, and the resolved context size when specified. Its backend section distinguishes whether the requested mode can be expressed from the configuration passed to that backend; `effective_status` remains `unknown` because the adapter does not inspect the runtime cache or verify model-specific context shifting. The `unsupported` and `unknown` arrays state the known limitation and unresolved behavior explicitly.
-
-llama.cpp receives `--cache-type-k iq4_nl`, `--cache-type-v q4_0` by default (or `q4_0`/`q4_0` with the safe fallback), `--context-shift`, and `--keep 1`. These are request/configuration facts, not evidence the selected model/runtime applied them; in particular, the pinned runtime can disable shifting for unsupported model contexts. Cera v0.7.5 cannot express Q4 cache quantization, so its adapter configures F16 and `n_keep=1`, preserving shift capability where supported. The model/context-specific result remains unknown. If Cera setup fails and generation switches to llama.cpp before output, the API/MCP status follows that fallback.
-
-MCP `complete_local_model` exposes the same status. Under protocol `2025-06-18`, its declared output schema accompanies a `structuredContent` object containing `text` and `cache_context_policy`; under the accepted legacy protocol `2024-11-05`, the original generated-text content block remains first and the policy is returned as an additional JSON text block.
-
-
-## Bounded mounted-media GGUF discovery
-
-`GET /v1/mounted-models` and MCP `list_mounted_models` discover existing regular `.gguf` files on `/dev` block-device mounts under `/media`, `/mnt`, or `/run/media`. Results are separate from the app-managed library; each result's `id` is the existing local path clients pass to inspection or completion, so no model is copied or downloaded. The scan reads directory entries and file metadata only—it does not open model files or read tensor weights.
-
-Traversal is descriptor-relative and uses `O_NOFOLLOW`/`AT_SYMLINK_NOFOLLOW` checks, so symlink entries are not followed. It confines candidate mount roots to the user-media roots, rejects paths with parent components, skips every nested mountpoint listed in the kernel mount table (including same-device bind mounts), and also refuses directories on another device. Discovery has fixed caps: 16 volumes, depth 4 below each mount root, 256 directories, 4096 directory entries, 32 returned GGUFs, and 4096 path bytes. The response reports the caps, scan counts, filesystem error count, mount-table availability, and an `incomplete` flag when a cap, path exclusion, or scan error prevents a complete result; skipped nested mountpoints also set this flag. Returned paths and filenames are disclosed because clients need them for direct selection; errors do not echo filesystem paths. The API remains loopback-only, and MCP remains stdio-only. This discovery does not change inference routing, output limits, Cera auto-routing, or best-effort cache/context behavior.
+- No N4000 boot claim and no N4000 speed claim anywhere in this repo:
+  only Stanley booting the image on the laptop establishes boot, and
+  only measurements on that laptop establish speed
+  ([`BENCHMARK_PLAN.md`](BENCHMARK_PLAN.md)).
+- Host/QEMU results are labeled as such and never presented as
+  target-device results.
+- The runner's intelligence limits are Synthexis's to state; this
+  repo repeats only its measured, attributed numbers.

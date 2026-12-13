@@ -1,0 +1,52 @@
+# Minimal Android cluster worker: the full Synthexis KeimKern runner
+# (seedcore_lab::api::serve) as an aarch64-linux-android executable,
+# pushed ephemerally over wired ADB to /data/local/tmp/ on an attached
+# Android device, where it serves on the device's 127.0.0.1:8765 and
+# the appliance reaches it through `adb forward tcp:18765`.
+#
+# Why a dedicated crate instead of building Synthexis' own
+# --bin seedcore-lab for Android: at the pinned commit
+# (ec5df829f57489e37bff8c4e65ce71f58a6420a9, v0.2.0) that bin's
+# Android main is empty (src/main.rs: `#[cfg(target_os = "android")]
+# fn main() {}`) and the --serve CLI (desktop_main in src/lib.rs) is
+# cfg(not(target_os = "android")). The Android entry point in the lib
+# is android_main, the eframe GUI for the APK. So the stock bin
+# cannot serve on Android at all; this crate is the smallest possible
+# headless entry point over the lib's public api::serve surface
+# (pub mod api; pub fn serve(&ApiConfig)), mirroring desktop_main's
+# --serve argument parsing exactly.
+#
+# The Synthexis dependency is a path dependency on
+# ../local/synthexis-src, which scripts/build-synthexis-android-worker.sh
+# points (symlink, or a pinned-tag clone) at a pin-verified checkout /
+# pinned-commit export before building. local/ is gitignored; the
+# built worker binary is never committed. This crate is deliberately
+# NOT a member of the OS workspace (see ../Cargo.toml): the appliance
+# GUI build must never pull the Synthexis dependency tree, and
+# `cargo test --workspace` at the repo root stays GUI-only.
+[package]
+name = "stanbeyond-synthexis-cluster-worker"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "STANBEYOND USB cluster worker: Synthexis seedcore-lab --serve for aarch64 Android, pushed ephemerally via wired ADB"
+
+[[bin]]
+name = "seedcore-lab-android"
+path = "src/main.rs"
+
+[dependencies]
+# default-features = false matches the appliance runner build: no wgpu
+# GPU kernels, no tree-sitter C grammars; CPU pseudo-AI + KeimKern
+# core only. (Both feature sets are cfg(not(android)) in Synthexis
+# anyway, but keep the two builds identical in intent.)
+seedcore_lab = { package = "seedcore-lab", path = "../local/synthexis-src", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+
+# Own workspace: never absorbed into the OS repo workspace above.
+[workspace]

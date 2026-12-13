@@ -1,5 +1,5 @@
 [Unit]
-Description=Mount USB model drive %I read-only for mmap GGUF use
+Description=Mount USB drive %I read-only for user files / seeded-expert library
 After=local-fs.target
 
 [Service]

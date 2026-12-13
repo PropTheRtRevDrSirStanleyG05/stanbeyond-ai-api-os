@@ -1,247 +1,354 @@
-# USB clustering (wired ADB / USB network)
+# USB clustering — Synthexis node over wired ADB
 
-Final clustering decision (Chat 2, Dec 3): wired clustering for
-Android/ChromeOS devices over ADB, ending on an **ephemeral push** —
-a small static Rust worker is pushed to `/data/local/tmp/ai_worker`,
-runs in the foreground of an `adb shell` session, and dies with that
-session when the cable is unplugged. **No installed app.** A
-companion APK is a fallback only (see below) and is **not built**.
+Status: design contract settled by Stanley's direction on 2026-12-13
+("Keep working on USB clustering"), in the Synthexis-runner era. This
+document is the contract the implementation streams build to. It
+**supersedes** [`USB_ADB_DETECTION.md`](USB_ADB_DETECTION.md): detection
+is now only the first step of bringing a node up, not the whole scope.
+No real phone has run this yet — there is no on-device proof, no speed
+claim, and no capacity claim until Stanley runs the checklist in
+§9 on the HP Stream with a real device. A mock-peer harness
+([`../smoke/cluster-mock-peer.sh`](../smoke/cluster-mock-peer.sh))
+exercises the routing contract on one host; a mock pass is not a
+device pass.
 
-Earlier Wi-Fi / generic RPC clustering was overruled and is not
-implemented. Do not build it. This is the same Debian Wayland kiosk
-appliance, not a separate pure-Rust/KMS OS.
+## 1. What a node is
 
-## What this stream delivers
+A cluster node is a **full Synthexis runner** — the same
+`seedcore-lab --serve` surface that runs on the laptop — running on an
+Android phone attached by a **USB data cable**. Implementation note:
+stock `seedcore-lab` cannot serve on Android at the pinned rev (its
+Android `main` is empty; `--serve` is desktop-only), so the on-device
+binary is `synthexis-cluster-worker/`, a minimal entry over the public
+`seedcore_lab::api::serve` surface with a loopback-only bind gate,
+built aarch64 and staged in the image as
+`/usr/share/stanbeyond/synthexis-cluster/seedcore-lab-android`
+(2,541,016 bytes at first build), pushed to the phone as
+`seedcore-lab`. Wired only: Wi-Fi clustering
+was overruled and stays overruled. There is **no installed app**: the
+runner is pushed ephemerally over ADB (zero-install) and started in a
+foreground `adb shell`. An APK is a fallback idea only; it is not
+built and not part of this design.
 
-* **Discovery** (`src/cluster.rs`): USB network interfaces
-  (`usb*` / `enx*` under `/sys/class/net`) and ADB devices
-  (`adb devices -l`). Runs in a background supervisor thread in
-  the GUI, every 5 s, plus immediately when a udev-triggered
-  helper touches `/run/stanbeyond/cluster-rescan`.
-* **Ephemeral push**: for an authorized ADB device, the host pushes
-  the worker binary, `chmod 755`s it, forwards `tcp:18080`, and
-  starts it in the foreground of `adb shell`. The worker dies when
-  the shell ends (unplug → SIGHUP / stdin EOF), and the supervisor
-  kills the shell and best-effort removes the pushed binary when the
-  device disappears.
-* **Auto standalone/cluster switching** with a GUI badge and node
-  list: Cluster mode when at least one worker is answering pings;
-  Standalone otherwise. A switch is **never applied while a
-  generation runs** — it is stored as pending, shown in the badge
-  ("Cluster · 1 node → Standalone pending"), and applied when the
-  generation finishes or the user stops it. A plug/unplug event
-  never kills a running generation.
-* **API**: `GET /v1/cluster` (live snapshot) and a `cluster` block
-  in `GET /v1/capabilities` (cheap observations only: sysfs
-  interfaces + whether adb/worker are installed, no subprocess).
-* **udev + systemd** (Wayland kiosk variant only): an ADB-interface
-  rule (`bInterfaceClass ff / bInterfaceSubClass 42 /
-  bInterfaceProtocol 01`, `TAG+="uaccess"` so the kiosk user can
-  open the device, no group change), a USB-net rule, and two
-  oneshot units that only bring the link up / touch the rescan
-  flag. The helper always exits 0; nothing here can fail the boot.
-* **Worker** (`worker/src/main.rs`): std-only, loopback TCP
-  `127.0.0.1:18080`, newline JSON, protocol v1:
-  `ping` / `info` (model, cores, RAM) / `shutdown`. Nothing else.
+```
+HP Stream (N4000, 4 GB)                              Android phone (USB cable)
+├─ seedcore-lab --serve 127.0.0.1:8765   [local]     └─ seedcore-lab --serve 127.0.0.1:8765  [node]
+├─ appliance API 127.0.0.1:7870  ──routes──┐              ▲ device loopback only
+│    └─ GUI badge: Standalone / Cluster·N  │              │ adb forward tcp:18765 tcp:8765
+└─ node URL http://127.0.0.1:18765 ────────┴──────────────┘  (USB transport only)
+```
 
-## What it does NOT do (honest scope)
+- On the phone the runner binds **device loopback** `127.0.0.1:8765`.
+  It is never bound to the phone's Wi-Fi/LAN interfaces.
+- The laptop reaches it through `adb forward tcp:18765 tcp:8765`, so
+  the laptop-side node URL is `http://127.0.0.1:18765` — laptop
+  loopback, carried over the USB cable by ADB. Nothing is exposed on
+  any network interface on either side.
+- The appliance API (`127.0.0.1:7870`) is the router: the GUI and API
+  clients keep talking to the appliance; the appliance decides per
+  request whether the local runner or the node runner answers (§4).
 
-* **No inference offload.** Generation still runs locally (llama.cpp
-  CPU) in both modes. The worker protocol is ping/info/shutdown
-  only. Distributed inference is a later step, gated on a real-device
-  test of this stream — do not claim a cluster speedup.
-* **No N4000 speed/token claim** anywhere in this stream.
-* **No APK.** The companion APK is fallback-only: it is documented
-  here, not built, and is only to be built if the push path is done
-  and green and the push path turns out unusable on a real device.
-  If that day comes, the APK would be a minimal shell that starts
-  the same worker binary on launch and stops it on exit; nothing
-  about the host side changes.
-* **No Wi-Fi clustering.** Overruled; do not add it.
+## 2. Why this helps a 4 GB N4000
 
-## Files
+Grounded in the actual Synthexis API (routes verified in the
+Synthexis repo's `src/api.rs`; see §3), not in invented endpoints:
 
-| File | Role |
+- **Generation-tier escalation runs on phone silicon.** The
+  `orion-synthexis` cascade answers pseudo-AI tiers first and
+  escalates only genuinely open-ended work to the KeimKern core
+  generation tier (`orion_synthexis.tier: "keimkern-core"`,
+  `mechanism: "generated"`). That generation is the expensive part on
+  a 2-core Goldmont Plus. Routing generation-capable requests to the
+  node moves that work to the phone's SoC and leaves the N4000's two
+  cores and 4 GB to the OS, GUI, and pseudo tiers. How much faster a
+  given phone is, is unmeasured until §9 runs — no number is claimed
+  here.
+- **Phone library/expert pooling.** A runner reports its seeded-expert
+  library in `GET /health` (`expert_count`, `library_bytes`,
+  `experts_url`) and lists it at `GET /v1/orion-synthexis/experts`.
+  Experts a user has seedified **on the phone** (their own models,
+  source license travels with the seed) are therefore visible to the
+  cluster through the node's own health/experts surface, without
+  copying seeded weights onto the laptop's eMMC or into the image.
+  **No seeded weights ship** — not in the image, not in the pushed
+  worker payload (§5). An unseeded phone reports `expert_count: 0`
+  and still serves the KeimKern core.
+- **Pseudo tiers stay local, exact, and fast.** `orion-synthexis-pseudo`
+  never generates and stays on the laptop unless the local runner is
+  down (§4), so the cluster only wakes for real work; exact symbolic /
+  rules / conversational answers don't pay a USB round trip and don't
+  depend on the cable.
+- **Standalone is unchanged.** No phone, no `adb`, no staged worker,
+  unauthorized device — the appliance behaves exactly as the
+  standalone Synthexis appliance. Clustering is additive; it can never
+  make the base appliance worse or fail its boot.
+
+What clustering is **not**: pooled RAM. The phone is not extra memory
+for the laptop, no swap/page pool is written to the phone, and no
+single model is split across the two machines. Each runner is whole;
+the appliance routes whole requests.
+
+## 3. Runner surface used (actual Synthexis routes)
+
+Only routes that exist in Synthexis `src/api.rs` are used, on both the
+local runner (`127.0.0.1:8765`) and the node (same paths via
+`127.0.0.1:18765`):
+
+| Route | Use in clustering |
 |---|---|
-| `src/cluster.rs` | Discovery, ADB command builders, state machine, supervisor, snapshot JSON, unit tests |
-| `worker/src/main.rs` | Ephemeral worker binary + protocol tests |
-| `src/api.rs` | `GET /v1/cluster`, `cluster` block in capabilities |
-| `src/gui.rs` | Badge, USB-cluster section, supervisor thread, deferred-switch wiring |
-| `variants/wayland-kiosk/files/etc/udev/rules.d/99-stanbeyond-cluster.rules` | ADB + USB-net triggers |
-| `variants/wayland-kiosk/files/etc/systemd/system/stanbeyond-cluster-link@.service` | Link-up on USB-net add/remove |
-| `variants/wayland-kiosk/files/etc/systemd/system/stanbeyond-cluster-scan.service` | Rescan poke on ADB add/remove |
-| `variants/wayland-kiosk/files/usr/local/bin/stanbeyond-cluster-net` | Link/rescan helper (always exits 0) |
-| `scripts/build-ai-worker-android.sh` | Cross-build the worker, stage `local/ai_worker` |
-| `scripts/stage-ai-worker.sh` | Stage the worker into an image (auto-builds it if missing, validates aarch64 ELF, fails the build rather than shipping without it) |
-| `scripts/build-wayland-kiosk-image.sh` | Installs the rules/units/helper; stages the worker via `stage-ai-worker.sh` |
-| `scripts/build-live-image.sh` | Same worker staging, for the base live image and the N4000 derivative |
-| `variants/wayland-kiosk/appliance.list.chroot` | Adds `android-sdk-platform-tools` (adb) |
+| `GET /health` | Node liveness + identity: `status`, `service: "orion-synthexis-api"`, `checkpoint`, `expert_count`, `library_bytes`, `experts_url`, tier counters |
+| `GET /v1/models` | Model list (`orion-synthexis`, `orion-synthexis-pseudo`, `keimkern`, `keimkern-chat/-code/-tool/-text`) |
+| `POST /v1/chat/completions` | Chat (OpenAI shape); response carries the `orion_synthexis` tier-attribution block (`tier`, `mechanism`, `confidence`, `expert_wakes`, …) |
+| `POST /v1/completions` | Completions shape, routed like chat |
+| `GET /v1/orion-synthexis/experts` | Node library listing (header scan; loads no weights) |
+| `GET /v1/orion-synthexis/tiers`, `GET /v1/orion-synthexis/tools` | Tier/tool surface, proxied as today |
 
-## Worker binary lookup (host side)
+There is no cluster-specific endpoint on the runner and none is
+invented here: a node is indistinguishable from the local runner
+except by which loopback port the appliance dialed. Cluster state is
+an **appliance** surface: `GET /v1/cluster` on `127.0.0.1:7870` (§6).
 
-In order: `$STANBEYOND_AI_WORKER`, `/usr/share/stanbeyond/ai_worker`
-(image install location), `~/.local/share/stanbeyond/ai_worker`,
-`/mnt/usb_models/ai_worker` (a worker staged on a mounted USB
-model drive). If none exists, devices are still detected and shown,
-but the node state is "worker not installed" and nothing is pushed.
+## 4. Routing contract
 
-Build it on a machine with the Android target + NDK:
+Routing is decided **once, at request start** (snapshot semantics,
+§4.3). The model class decides the preferred target:
+
+| Request | Node healthy | Node absent/unhealthy | Local down, node healthy | Both down |
+|---|---|---|---|---|
+| `orion-synthexis-pseudo` (never generates) | **Local** | Local | Node (fallback) | Honest `503` |
+| `orion-synthexis` and other chat/completions models | **Cluster node** | Local | Node | Honest `503` |
+
+### 4.1 Fallback
+
+- If the preferred target fails **before any response bytes** (connect
+  refused, forward dead, health-flip mid-flight), the appliance makes
+  **exactly one** fallback attempt to the other runner and marks the
+  attribution `fallback: true` with a `reason`.
+- **No duplicated output, ever.** Once a response has started, there
+  is no retry: a mid-response failure is reported as a failure, not
+  silently re-answered by the other runner. One request produces at
+  most one answer.
+- If both runners are down the appliance returns an honest `503`
+  naming what was tried. It never fabricates a reply locally.
+
+### 4.2 Attribution
+
+Every chat/completions response carries both blocks, so the GUI can
+show *which machine* and *which tier* answered:
+
+- `orion_synthexis` — the answering runner's own tier attribution,
+  passed through intact (`tier` / `mechanism` / `confidence` /
+  `expert_wakes` / …).
+- `cluster` — added by the appliance router:
+
+```json
+"cluster": {
+  "routed_to": "cluster",
+  "node_serial": "<adb serial, or null for mock/standalone>",
+  "node_label": "<device model/label, or \"mock\" in mock mode>",
+  "fallback": false,
+  "reason": "node healthy; generation-capable model prefers cluster"
+}
+```
+
+`routed_to` is `"cluster"` or `"local"`. `fallback: true` means the
+preferred target failed pre-response and the other runner answered;
+`reason` says why in plain words. An answer without attribution is a
+bug, not a style choice — the same rule the runner already follows
+for tiers.
+
+### 4.3 Deferred switch (snapshot at request start)
+
+Node health is polled in the background, but a health change never
+reroutes a request already in flight. Each request snapshots the
+routing state when it starts and completes (or fails/falls back once,
+per §4.1) under that snapshot. The badge (§6) may show `pending`
+while a switch is waiting for in-flight work to drain; new requests
+use the new state, in-flight requests are never duplicated or moved.
+
+## 5. Node lifecycle
+
+Staging paths on the phone (zero-install, shell-writable, no app):
+
+```
+/data/local/tmp/stanbeyond-synthexis/
+├── seedcore-lab            (synthexis-cluster-worker, aarch64; see §1)
+├── keimkern-scaled.ckpt    (the KeimKern core checkpoint)
+└── library/                (user-seedified experts only; ships empty)
+```
+
+The pushed payload is the runner binary + core checkpoint + an empty
+`library/` directory. **Seeded weights are held back** — none ship in
+the image and none are pushed; a user who seedifies their own model
+places it in the node's `library/` themselves (source license travels
+with the seed).
+
+Lifecycle, driven by the appliance when a device appears:
+
+1. **Detect.** udev tags the ADB USB interface (`ff/42/01`) `uaccess`;
+   the appliance polls `adb devices -l`. Only state `device`
+   (authorized) is usable; `unauthorized`/`offline` are reported with
+   their reason and never treated as ready. Detection can never fail
+   the boot.
+2. **Push.** `adb push` the worker payload to
+   `/data/local/tmp/stanbeyond-synthexis/` (binary, checkpoint,
+   `library/`), `chmod +x` the binary. Push is idempotent: re-plugging
+   reuses/replaces the same paths.
+3. **Forward.** `adb forward tcp:18765 tcp:8765` — laptop loopback
+   18765 → device loopback 8765, over USB only.
+4. **Start.** Foreground `adb shell` running
+   `seedcore-lab --serve 127.0.0.1:8765 --checkpoint
+   /data/local/tmp/stanbeyond-synthexis/keimkern-scaled.ckpt
+   --library /data/local/tmp/stanbeyond-synthexis/library`.
+   Foreground is deliberate: the process's lifetime is tied to the
+   cable/session, not daemonized into the phone.
+5. **Health.** Poll `GET http://127.0.0.1:18765/health` until
+   `status: "ok"` (bounded wait; on timeout the node is reported
+   unhealthy with the reason and routing stays local). Read
+   `expert_count`/`checkpoint` for the badge and `/v1/cluster`.
+6. **Serve.** Node is healthy; routing follows §4. Health keeps
+   polling; a flip to unhealthy takes effect for new requests
+   (deferred switch, §4.3).
+7. **Stop / unplug.** Unplugging kills the foreground `adb shell`, so
+   **the worker process dies on unplug**; the forward disappears with
+   the device. The appliance marks the node gone, badge returns
+   `pending → Standalone`, and in-flight requests finish or fall back
+   once per §4.1. Honest leftover note: the pushed files under
+   `/data/local/tmp/stanbeyond-synthexis/` **remain on the phone as
+   inert files** after unplug — nothing runs them, no app is
+   installed, and they can be deleted with
+   `adb shell rm -rf /data/local/tmp/stanbeyond-synthexis`. "Ephemeral"
+   describes the process and the install footprint, not a promise
+   that the bytes vanish.
+
+Safe defaults at every step: no staged Android worker in the image,
+no `adb` binary, unauthorized device, push failure, health timeout —
+each leaves the appliance **standalone and fully functional**, with
+the reason surfaced in the GUI/`/v1/cluster`, never a boot or chat
+failure.
+
+## 6. Appliance surface
+
+- `GET /v1/cluster` (`127.0.0.1:7870`) — cluster state: mode
+  (standalone/cluster/pending), node serial + label, node URL, node
+  health (`expert_count`, `checkpoint` from the node's `/health`),
+  local runner health, and the reason for the current state. In mock
+  mode (§7) it labels the node `mock`.
+- **GUI badge:** `Standalone` (no healthy node), `Cluster · N`
+  (N healthy nodes; N is 1 in this design — one wired phone),
+  `pending` (device seen / node starting / switch draining per
+  §4.3). The badge must never claim cluster routing that isn't
+  happening: `Cluster · 1` only after node `/health` is `ok`.
+- Chat/completions responses carry the `cluster` attribution block
+  (§4.2) alongside `orion_synthexis`.
+
+## 7. Mock mode (host testing, never a device claim)
+
+For reproducible host testing without a phone, the appliance accepts:
 
 ```sh
-scripts/build-ai-worker-android.sh   # cargo ndk, stages local/ai_worker
+STANBEYOND_CLUSTER_NODE_URL=http://127.0.0.1:18765
 ```
 
-The script fails cleanly when `cargo-ndk`, the
-`aarch64-linux-android` target, or the NDK is missing. The image
-build stages the binary through `scripts/stage-ai-worker.sh`
-(`scripts/build-wayland-kiosk-image.sh` and
-`scripts/build-live-image.sh`, which the N4000 derivative uses):
-if `local/ai_worker` is missing it is built on demand; if the
-build fails, the image build FAILS LOUDLY with instructions
-instead of shipping an image without it. The only way to ship
-without the worker is the explicit opt-out
-`STANBEYOND_SKIP_AI_WORKER=1`, which prints a loud warning. The
-staged binary is checked to be an ARM aarch64 ELF before it is
-installed, and the image verifiers (`verify-live-image.sh`,
-`verify-wayland-kiosk-image.sh`, and via the former,
-`verify-n4000-image.sh`) require
-`usr/share/stanbeyond/ai_worker` in the image and check it is a
-stripped aarch64 ELF. The binary itself is never committed to git
-(`local/` is gitignored). Reference build (2026-12-05, NDK
-26.3.11579264, cargo-ndk, `aarch64-linux-android` target — all
-already present on this host, nothing installed): stripped aarch64
-ELF, 429,120 bytes, sha256
-`1b067ce6dd3d1e2818756387f51225480ee386d9ece812eaf8c26fdcc72c07e9`;
-the host-side worker crate's 6 protocol tests pass, and the full
-`cargo test` suite stays green.
+- **Loopback only**, validated the same way as the local runner URL:
+  a LAN/public URL is refused, not dialed.
+- The node at that URL is labelled **`mock`** in `/v1/cluster`, the
+  badge, and attribution (`node_label: "mock"`, `node_serial: null`).
+  A mock node is a second `seedcore-lab` on the same host; it proves
+  routing/fallback/attribution logic and **nothing** about a real
+  phone, USB, or ADB.
+- [`../smoke/cluster-mock-peer.sh`](../smoke/cluster-mock-peer.sh) is
+  the harness: local runner on 8765, mock node runner on 18765,
+  appliance API on 7870 with the env above; asserts standalone
+  baseline, cluster routing with tier attribution, pseudo-stays-local,
+  node-killed fallback (`fallback: true`), and both-down honest 503,
+  with real curl output per assertion.
 
-## How the pieces talk
+## 8. Security
 
-```
-phone --USB--> udev rule (ADB iface / usb*|enx* net)
-                  |  (oneshot, always exit 0)
-                  v
-         stanbeyond-cluster-net link|rescan
-                  |  touches /run/stanbeyond/cluster-rescan
-                  v
-         GUI supervisor thread (5 s poll + rescan flag)
-                  |  adb devices -l, sysfs scan
-                  |  push / chmod / forward / adb shell ai_worker
-                  |  ping 127.0.0.1:18080
-                  v
-         state machine -> badge / node list / GET /v1/cluster
-```
+- **Loopback + USB only.** Local runner `127.0.0.1:8765`, appliance
+  `127.0.0.1:7870`, node URL `http://127.0.0.1:18765` via
+  `adb forward`, node bind device-loopback `127.0.0.1:8765`. No LAN
+  bind, no tunnel, no reverse proxy, no Wi-Fi path — on either
+  machine. Loopback has no auth by design; that is only safe because
+  nothing here leaves the cable.
+- **Authorization is the phone's.** ADB requires USB debugging enabled
+  and the user accepting "Allow USB debugging" for this laptop's key;
+  an `unauthorized` device gets nothing pushed and nothing forwarded.
+- **No installed app, no persistence hooks.** The worker is a
+  foreground shell process in `/data/local/tmp`; it does not survive
+  unplug/reboot, installs no package, and requests no Android
+  permissions. Inert leftover files are stated honestly in §5.7.
+- **No seeded weights move.** The push payload is binary + core
+  checkpoint + empty library. User-seedified experts stay where the
+  user put them; the cluster reads the node's `expert_count`/listing,
+  it does not copy libraries between machines.
+- USB block storage rules are unchanged: no swap/page pool on USB
+  storage, read-only mounts, never eligible for the safe SD format
+  (removable MMC only).
 
-The GUI and the API are separate processes: the API runs its own
-read-only observation (`cluster::observe()`, no push, no state
-machine) per `GET /v1/cluster` request. The GUI owns the only
-state machine and the only push path.
+## 9. On-laptop / phone test steps (Stanley, real hardware)
 
-## On-laptop test steps (Stanley)
+Not yet run — no real phone was available when this was written.
+Report could-not-check rather than assuming any step.
 
-Prerequisites on the laptop image: `android-sdk-platform-tools`
-installed (in the image package list) and the worker binary staged
-(`/usr/share/stanbeyond/ai_worker` — check the GUI's USB-cluster
-section says "Worker binary: installed at …"; if it says "not
-installed", stage it first, see above).
+Setup:
 
-### 1. Standalone baseline (nothing plugged in)
+1. Phone: enable Developer options → **USB debugging on**. Use a
+   **data cable** (charge-only cables will not enumerate ADB).
+2. Boot the kiosk image on the HP Stream. Badge should read
+   **Standalone**; chat works against the local runner.
+3. Plug the phone in. On the phone, accept **"Allow USB debugging"**
+   (check "Always allow from this computer" only if you want to skip
+   it next time).
+4. On the laptop, `adb devices -l` must show the phone with state
+   **`device`** — not `unauthorized` (prompt not accepted / wrong
+   cable / debugging off) and not `offline` (replug). Only `device`
+   proceeds.
 
-1. Boot the kiosk image, open the AI Appliance Console.
-2. Header badge (top right) reads **● Standalone** (grey).
-3. The "USB cluster" section reads "Standalone: no cluster node
-   attached." and "adb: installed", "Worker binary: installed at
-   /usr/share/stanbeyond/ai_worker".
-4. `curl http://127.0.0.1:7870/v1/cluster` (from a terminal on the
-   laptop, if the API is running) returns `"mode": "Standalone"`,
-   `"node_count": 0`.
+Expectations:
 
-### 2. Plug in a phone (ADB path)
+5. Badge: `Standalone` → `pending` (push + start + health; expect
+   seconds to ~a minute on first plug, faster on re-plug when the
+   payload is already on the phone) → **`Cluster · 1`** once node
+   `/health` answers `ok`. If it sticks at `pending`, `GET
+   /v1/cluster` must say why (push failed, health timeout, …) and
+   chat must keep working locally.
+6. Ask an open-ended question (generation-capable model): answer
+   attribution shows `cluster.routed_to: "cluster"` with the phone's
+   serial/label, plus the `orion_synthexis` tier block.
+7. Ask a pseudo question (e.g. "15% of 200" on
+   `orion-synthexis-pseudo`): `routed_to: "local"`, exact answer,
+   no dependence on the cable.
+8. **Unplug mid-generation:** start a long generation routed to the
+   node, pull the cable. Expect exactly one outcome — the in-flight
+   answer completes, or one local fallback answer with
+   `fallback: true` — **never two answers, never a duplicated or
+   spliced reply**. Badge goes `pending` → `Standalone`; subsequent
+   questions route local.
+9. After unplug, confirm the worker is gone: replug and
+   `adb shell ps -A | grep seedcore-lab` shows no surviving process
+   from the previous session (a fresh one may start for the new
+   session). Leftover files under
+   `/data/local/tmp/stanbeyond-synthexis/` are expected and inert.
+10. Safe defaults: boot with no phone (Standalone, all chat local);
+    plug in with USB debugging **off** or decline the prompt
+    (`unauthorized`: badge stays Standalone, reason surfaced, nothing
+    pushed); image without a staged Android worker or without `adb`
+    (Standalone, reason surfaced). None of these may fail boot or
+    chat.
 
-1. On the phone: Settings → About phone → tap Build number 7×
-   (Developer options on), then Developer options → **USB
-   debugging ON**. Use a data cable (charge-only cables do not
-   work), plug it into the laptop.
-2. On the phone, accept the "Allow USB debugging?" prompt for this
-   laptop (check "Always allow from this computer" if you want).
-3. Within ~5 s the badge should read **● Cluster · 1 node**
-   (green). The USB-cluster section lists the phone (model name),
-   state "worker running", and the worker's reported cores/RAM.
-4. `adb devices` on the laptop should list the phone as `device`
-   (not `unauthorized` — if unauthorized, the prompt in step 2 was
-   not accepted; the GUI shows "not usable (state: unauthorized)").
-5. On the phone, `adb shell ls -l /data/local/tmp/ai_worker`
-   should show the pushed binary while plugged in.
+## 10. What is NOT claimed
 
-### 3. Safe switching while generating
-
-1. Start a generation in the GUI (any local model).
-2. While it runs, unplug the phone. The badge must show
-   **"Cluster · 1 node → Standalone pending"** (amber) and the
-   section must say the switch is waiting for the generation to
-   finish. **The generation must keep running and finish normally.**
-3. When it finishes, the badge flips to **● Standalone** on its own.
-4. Plug the phone back in mid-generation: badge shows
-   "Standalone → Cluster pending" until the generation ends, then
-   flips to Cluster.
-
-### 4. Unplug cleanup
-
-1. With no generation running, unplug the phone. Badge returns to
-   Standalone within ~5 s.
-2. Plug the phone back in and run `adb shell ls
-   /data/local/tmp/ai_worker` — after an unplug the supervisor
-   attempts removal, so the file should be gone until the next
-   plug-in pushes it again. (If the cable is yanked mid-push the
-   file may remain; the next plug-in overwrites it — harmless,
-   `/data/local/tmp` is cleared on phone reboot.)
-
-### 5. No-worker / no-adb behaviour (safe defaults)
-
-1. If the worker binary is missing, plugging a phone in shows the
-   node as "worker not installed" and the badge stays Standalone.
-   Nothing is pushed, nothing crashes.
-2. If `adb` is missing, the section says "adb: not installed" and
-   discovery reports no ADB devices; the appliance works standalone.
-
-## What could NOT be verified without real devices
-
-* No Pixel phone, Chromebook, or Android device was available in
-  this VM, and no `adb` binary was installed here — so **no real
-  push, no real worker run on a device, no real plug/unplug
-  transition was observed**. The state machine, parsing, command
-  construction, and protocol are unit-tested; the end-to-end path
-  is not.
-* The udev rules and systemd units were syntax-checked
-  (`udevadm verify`, `systemd-analyze verify`) but never triggered
-  by a real device event.
-* The worker **does** cross-compile for `aarch64-linux-android`
-  (verified here with `cargo ndk`), and its host build passes its
-  protocol tests — but it has never run on Android hardware.
-* The kiosk image itself was not rebuilt here (no live-build /
-  Debian host in this VM), so the install lines in
-  `scripts/build-wayland-kiosk-image.sh` and the
-  `android-sdk-platform-tools` package entry are unproven until an
-  image build runs on a Debian host. The staging helper itself
-  (`scripts/stage-ai-worker.sh`) was exercised here in all four
-  paths — staged binary, on-demand auto-build (reproducible,
-  identical sha256), explicit skip opt-out, build failure, and
-  wrong-arch rejection — but the end-to-end image build that calls
-  it is not.
-* ChromeOS devices speak ADB the same way, but none was tested;
-  treat ChromeOS as "same code path, unverified device".
-
-## Troubleshooting
-
-* Badge stays Standalone with the phone plugged in: check the node
-  line in the USB-cluster section — it names the reason
-  ("unauthorized", "worker not installed", "push failed: …").
-* `unauthorized`: accept the USB-debugging prompt on the phone;
-  if it never appears, toggle USB debugging off/on, try another
-  cable/port, and check `adb devices` shows the serial.
-* Push fails with "no permissions": the udev rule grants the seat
-  user access via `uaccess`; if the rule did not apply (old image),
-  re-plug after `sudo udevadm control --reload-rules`.
-* Worker answers nothing: `adb forward --list` should show the
-  phone's serial with `tcp:18080`; `adb shell ps -A | grep
-  ai_worker` should show the process while plugged in.
+- No real-device proof: no phone has run the pushed worker, no USB
+  timing/speed/capacity number exists, and the mock harness (§7)
+  proves routing logic only.
+- No N4000 boot or speed claim follows from this document (unchanged
+  repo rule: only booting/measuring on the laptop establishes those).
+- No pooled RAM, no model splitting, no phone-as-swap.
+- No Wi-Fi/LAN clustering, ever (overruled); no installed Android app
+  (APK fallback only, not built).
+- No seeded weights shipped or pushed; expert pooling covers only
+  experts the user seedified themselves.
+- Multi-node (>1 phone) routing is out of scope; the badge's `N` is
+  honest headroom, not a shipped capability.

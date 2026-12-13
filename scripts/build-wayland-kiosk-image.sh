@@ -10,7 +10,7 @@ if [[ $# -gt 1 ]]; then
     exit 2
 fi
 if [[ "$(uname -m)" != "x86_64" ]]; then
-    echo "The Rust GUI and bundled CPU runtime are built for amd64; use an x86_64 build host." >&2
+    echo "The Rust GUI and Synthexis runner are built for amd64; use an x86_64 build host." >&2
     exit 2
 fi
 for tool in cargo lb sudo; do
@@ -120,6 +120,14 @@ install -D -m 0644 \
 install -D -m 0644 \
     "$repo_root/variants/wayland-kiosk/files/etc/udev/rules.d/99-stanbeyond-usb-models.rules" \
     "$includes/etc/udev/rules.d/99-stanbeyond-usb-models.rules"
+# ADB uaccess rule: kiosk user can open the ADB interface for device
+# detection + wired USB clustering (worker push + adb forward).
+# Identical copy also lives in config/includes.chroot for the live
+# image; installing the variants/ copy keeps this builder correct
+# even if the config copy changes.
+install -D -m 0644 \
+    "$repo_root/variants/wayland-kiosk/files/etc/udev/rules.d/99-stanbeyond-adb-detection.rules" \
+    "$includes/etc/udev/rules.d/99-stanbeyond-adb-detection.rules"
 install -D -m 0755 \
     "$repo_root/variants/wayland-kiosk/files/usr/local/bin/stanbeyond-n4000-tune" \
     "$includes/usr/local/bin/stanbeyond-n4000-tune"
@@ -129,41 +137,28 @@ install -D -m 0755 \
 install -D -m 0755 \
     "$repo_root/variants/wayland-kiosk/files/usr/local/bin/stanbeyond-usb-mount" \
     "$includes/usr/local/bin/stanbeyond-usb-mount"
-# USB clustering (wired ADB / USB net): udev rules, oneshot units,
-# and the link/rescan helper. The boot chain above (greetd config/
-# override, kiosk launcher) is untouched by this block. The units
-# are oneshot and the helper always exits 0, so a missing device or
-# a missing helper cannot fail the boot.
+# Synthexis KeimKern runner: the image's only AI runtime. The unit
+# and sysusers files also arrive via the copied config/includes.chroot;
+# installing the variants/ copies over them keeps this builder correct
+# even if the config copies change (the two copies are kept identical).
+# The runner is NOT a boot dependency: greetd/Cage and the GUI start
+# whether or not it is up. The boot chain above is untouched here.
 install -D -m 0644 \
-    "$repo_root/variants/wayland-kiosk/files/etc/udev/rules.d/99-stanbeyond-cluster.rules" \
-    "$includes/etc/udev/rules.d/99-stanbeyond-cluster.rules"
+    "$repo_root/variants/wayland-kiosk/files/etc/systemd/system/stanbeyond-synthexis.service" \
+    "$includes/etc/systemd/system/stanbeyond-synthexis.service"
 install -D -m 0644 \
-    "$repo_root/variants/wayland-kiosk/files/etc/systemd/system/stanbeyond-cluster-link@.service" \
-    "$includes/etc/systemd/system/stanbeyond-cluster-link@.service"
-install -D -m 0644 \
-    "$repo_root/variants/wayland-kiosk/files/etc/systemd/system/stanbeyond-cluster-scan.service" \
-    "$includes/etc/systemd/system/stanbeyond-cluster-scan.service"
-install -D -m 0755 \
-    "$repo_root/variants/wayland-kiosk/files/usr/local/bin/stanbeyond-cluster-net" \
-    "$includes/usr/local/bin/stanbeyond-cluster-net"
-# Android worker binary. scripts/stage-ai-worker.sh builds it on
-# demand when local/ai_worker is missing and FAILS the image build
-# rather than shipping without it (unless the operator explicitly
-# opts out with STANBEYOND_SKIP_AI_WORKER=1). The boot chain above
-# (greetd config/override, kiosk launcher) is untouched by this block.
-"$repo_root/scripts/stage-ai-worker.sh" "$repo_root" "$includes"
-# llama.cpp RPC server binary (aarch64 Android), staged only if
-# present. Build it with scripts/build-rpc-server-android.sh, which
-# stages local/llama-rpc-server; without it the appliance still
-# boots and clusters, but reports "rpc server not installed" and
-# inference offload is unavailable.
-if [[ -f "$repo_root/local/llama-rpc-server" ]]; then
-    install -D -m 0755 \
-        "$repo_root/local/llama-rpc-server" \
-        "$includes/usr/share/stanbeyond/llama-rpc-server"
-else
-    echo "NOTE: local/llama-rpc-server not staged; the image will ship without the Android RPC server binary (inference offload unavailable). Build it with scripts/build-rpc-server-android.sh." >&2
-fi
+    "$repo_root/variants/wayland-kiosk/files/etc/sysusers.d/stanbeyond-synthexis.conf" \
+    "$includes/etc/sysusers.d/stanbeyond-synthexis.conf"
+install -d "$includes/etc/systemd/system/multi-user.target.wants"
+ln -sf ../stanbeyond-synthexis.service \
+    "$includes/etc/systemd/system/multi-user.target.wants/stanbeyond-synthexis.service"
+# Build/stage seedcore-lab + KeimKern core checkpoint (pinned v0.2.0,
+# -C target-cpu=goldmont-plus, no AVX) and the Android USB-cluster
+# worker at /usr/share/stanbeyond/synthexis-cluster/seedcore-lab-android
+# (aarch64, same pin; checkpoint reused, no second copy). Fails the
+# image build rather than shipping without the runner or the worker
+# (STANBEYOND_SKIP_CLUSTER_WORKER=1 is the explicit worker opt-out).
+"$repo_root/scripts/stage-synthexis-runner.sh" "$repo_root" "$includes"
 # One-click SD-format helper (root, via sudo) and its sudoers rule.
 # The helper re-validates the eligibility gate itself; the sudoers
 # drop-in grants the kiosk user NOPASSWD for exactly that helper.
@@ -181,34 +176,12 @@ ln -s /etc/systemd/system/stanbeyond-tiered-swap.service \
 ln -s /usr/lib/systemd/system/zramswap.service \
     "$includes/etc/systemd/system/multi-user.target.wants/zramswap.service"
 install -m 0755 "$app" "$includes/usr/local/bin/stanbeyond-ai-appliance"
-install -m 0644 "$repo_root/docs/MODEL_PROFILES.md" \
-    "$includes/usr/share/doc/stanbeyond-ai-appliance/MODEL_PROFILES.md"
 rm -f -- \
     "$includes/etc/systemd/system/display-manager.service" \
     "$includes/etc/systemd/system/graphical.target.wants/lightdm.service" \
     "$includes/etc/systemd/system/graphical.target.wants/greetd.service"
 ln -s /usr/lib/systemd/system/greetd.service \
     "$includes/etc/systemd/system/graphical.target.wants/greetd.service"
-
-# Rebuild the pinned backend only for a source checkout with no complete staged
-# runtime. Existing verified runtime files are copied forward unchanged.
-runtime_complete=1
-for required in \
-    "$includes/usr/local/bin/llama-cli" \
-    "$includes/usr/local/bin/llama-cli-sse42" \
-    "$includes/usr/local/bin/llama-cli-goldmont" \
-    "$includes/usr/local/bin/llama-cli-vulkan" \
-    "$includes/usr/share/doc/stanbeyond-ai-appliance/llama.cpp/BUILD-INFO.txt" \
-    "$includes/usr/share/doc/stanbeyond-ai-appliance/llama.cpp/third-party/LICENSE"; do
-    if [[ ! -f "$required" ]]; then
-        runtime_complete=0
-    fi
-done
-if [[ "$runtime_complete" -ne 1 ]]; then
-    install -d "$workdir/scripts"
-    cp "$repo_root/scripts/build-cpu-runtime.sh" "$workdir/scripts/build-cpu-runtime.sh"
-    (cd "$workdir" && BUILD_JOBS="${BUILD_JOBS:-4}" scripts/build-cpu-runtime.sh)
-fi
 
 # Give this image distinct ISO volume/application metadata and output name.
 python3 - "$workdir/auto/config" <<'PY'

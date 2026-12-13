@@ -13,10 +13,13 @@ python3-xdg
 libgl1
 libegl1
 libgl1-mesa-dri
-libvulkan1
-mesa-vulkan-drivers
 firmware-intel-graphics
-# Shared C++ standard-library and OpenMP runtime for the bundled llama.cpp CLI.
-libstdc++6
-libgomp1
+# No Vulkan/OpenMP/C++ runtime packages: the Synthexis runner
+# (seedcore-lab, CPU pseudo-AI + KeimKern core, --no-default-features)
+# links only libc/libm/libgcc; libgl1/libegl1 above cover the GUI's
+# dynamically loaded EGL/GL path.
 curl
+# adb: USB/ADB device detection + wired USB clustering (push the
+# Synthexis Android worker ephemerally to /data/local/tmp/, reach it
+# via adb forward tcp:18765). Wired only, never Wi-Fi.
+android-sdk-platform-tools

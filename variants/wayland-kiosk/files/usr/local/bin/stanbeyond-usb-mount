@@ -1,5 +1,7 @@
 #!/bin/sh
-# Mount one USB block partition read-only for mmap GGUF use.
+# Mount one USB block partition read-only (user files, e.g. a
+# seeded-expert library the user seedified themselves; no model
+# weights ship in the image).
 # $1 = kernel device name (e.g. sda1). Best-effort only: always exits 0.
 # Never mounts a second device over an occupied mountpoint, never mounts
 # swap or signature-less devices, and never writes anything to the USB
