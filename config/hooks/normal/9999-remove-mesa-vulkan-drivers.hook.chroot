@@ -12,3 +12,19 @@ set -eu
 if dpkg-query -W -f='${Status}' mesa-vulkan-drivers 2>/dev/null | grep -q 'install ok installed'; then
     apt-get remove --purge -y mesa-vulkan-drivers
 fi
+
+# live-build's firmware queue installs every package that ships a
+# file under /lib/firmware in the configured archive areas. That
+# includes indi-dsi (Meade DSI camera driver, main), whose chain
+# libindidriver1 -> libfftw3-double3 -> libgomp1 dragged the banned
+# OpenMP runtime into the kiosk image even after adb replaced the
+# android-sdk-platform-tools metapackage (Actions run 49166649887:
+# complete ISO built, verifier rejected libgomp1). The kiosk has no
+# astronomy cameras; purge the indi stack explicitly. No autoremove:
+# it would also drop Recommends the kiosk relies on.
+for package in indi-dsi libindidriver1 libindi-data libcfitsio10t64 \
+    libfftw3-double3 libnova-0.16-0t64 libgomp1; do
+    if dpkg-query -W -f='${Status}' "$package" 2>/dev/null | grep -q 'install ok installed'; then
+        apt-get remove --purge -y "$package"
+    fi
+done
