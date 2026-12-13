@@ -32,7 +32,10 @@ firmware-intel-graphics
 # device detection + wired USB clustering (2026-12-13: push the
 # Synthexis Android worker ephemerally to /data/local/tmp/, reach
 # it via adb forward tcp:18765; wired only, never Wi-Fi).
-android-sdk-platform-tools
+# adb alone, NOT android-sdk-platform-tools: that metapackage pulls
+# dmtracedump -> graphviz -> libimagequant0 -> libgomp1 (plus ~68
+# other packages) into the kiosk image (Actions run 49162878860).
+adb
 curl
 # sudo for exactly one thing: the SD-format helper. The kiosk user gets
 # NOPASSWD for /usr/local/bin/stanbeyond-sd-format only (see
