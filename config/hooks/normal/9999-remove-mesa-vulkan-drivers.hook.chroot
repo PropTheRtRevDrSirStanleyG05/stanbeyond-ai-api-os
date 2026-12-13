@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+
+# libvulkan1 (the Vulkan loader) hard-depends from libgl1-mesa-dri,
+# which the GUI needs for GL on the UHD 600, and the loader
+# Recommends mesa-vulkan-drivers, so live-build's default
+# install-recommends pulls the full Vulkan driver stack into the
+# kiosk image (Actions runs 49155991984 / 49159619579: complete ISO
+# built, verifier rejected mesa-vulkan-drivers). The kiosk ships no
+# Vulkan drivers by design; remove the recommended drivers package
+# in the chroot, keeping the loader library mesa-dri requires.
+if dpkg-query -W -f='${Status}' mesa-vulkan-drivers 2>/dev/null | grep -q 'install ok installed'; then
+    apt-get remove --purge -y mesa-vulkan-drivers
+fi
