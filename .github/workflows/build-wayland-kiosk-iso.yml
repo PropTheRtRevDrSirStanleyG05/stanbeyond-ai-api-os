@@ -136,6 +136,19 @@ jobs:
               useradd -m -s /bin/bash builder
               echo "builder ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/builder
               chmod 0440 /etc/sudoers.d/builder
+              # Connector snapshot pushes drop executable bits, so
+              # scripts checked out from GitHub are 0644 — run
+              # 49152137989 died exit 126 Permission denied on
+              # scripts/build-wayland-kiosk-image.sh. Restore +x on
+              # everything the build executes or installs as a
+              # program (build/stage/verify scripts, smoke scripts,
+              # live-build hooks, in-image /usr/local/bin helpers).
+              chmod +x /work/scripts/*.sh /work/scripts/*.py \
+                /work/scripts/*.hook.chroot /work/smoke/*.sh || true
+              find /work/config/hooks /work/variants \
+                -type f \( -name "*.hook.chroot" \
+                -o -path "*/usr/local/bin/*" \) \
+                -exec chmod +x {} + || true
               chown -R builder:builder /work
               su builder -c "
                 set -euo pipefail
